@@ -50,7 +50,7 @@ export async function refresh() {
   $('#side-label').textContent = showAll ? '文件管理器 · 全部' : '文件管理器';
   if (!showAll && !focus?.path) {
     roots = all;
-    $('#roots').innerHTML = `<div class="tree-empty" style="padding:6px 16px">${esc(focus?.hint || '这个页面没有对应的文件夹。点右上角“全部”看整个沙箱。')}</div>`;
+    $('#roots').innerHTML = `<div class="tree-empty" style="padding:6px 16px" title="${esc(focus?.tip || '点右上角“全部”看整个沙箱')}">${esc(focus?.hint || '没有对应的文件夹')}</div>`;
     return;
   }
   roots = showAll ? all : [{ name: focus.name, path: focus.path, mode: 'rw', sandbox: true }];

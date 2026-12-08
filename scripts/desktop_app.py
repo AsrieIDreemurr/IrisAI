@@ -159,13 +159,28 @@ def hub_up():
         return False
 
 
-def ensure_hub():
-    if hub_up():
+def port_open(port):
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
         return True
-    log("网页服务没在运行，运行开机启动脚本")
+    except OSError:
+        return False
+
+
+def run_start_script():
     import shutil                       # 装了 PowerShell 7 用 pwsh，没装用 Windows 自带的 powershell（5.1）
     subprocess.Popen([shutil.which("pwsh") or "powershell", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File",
                       os.path.join(ROOT, "scripts", "start-llama-swap.ps1")], creationflags=0x08000000)
+
+
+def ensure_hub():
+    if hub_up():
+        if not port_open(8080):         # 网页服务在、调度器（启动脚本里固定 8080）挂了：脚本会跳过网页服务，只拉起调度器
+            log("调度器没在运行，运行开机启动脚本")
+            run_start_script()
+        return True
+    log("网页服务没在运行，运行开机启动脚本")
+    run_start_script()
     for _ in range(60):
         time.sleep(1)
         if hub_up():

@@ -129,9 +129,9 @@ SCHEMAS = [
        "mode：text 文字（默认）、table 表格、formula 公式、chart 图表。同样要换显卡上的模型。",
        {"path": S, "mode": {"type": "string", "enum": ["text", "table", "formula", "chart"]}}, ["path"]),
     fn("generate_image", "生成二次元插画，保存到沙箱的“图片”文件夹。prompt 用英文 Danbooru 标签，逗号分隔（写中文也行，会自动转成标签）。"
-       "model：noobai（默认，二次元，光影对比强）、anima29（夜景、暗场景备选）、qwen21（写实、画面里要有文字时用，提示词直接写中文句子）。preset 是画风预设 id：clear 透明透亮、light 光影质感，可不填。",
+       "model：noobai（默认，二次元，光影对比强）、anima29（夜景、暗场景备选）、qwen21（写实、画面里要有文字时用，提示词直接写中文句子）、h3img（H3 Image：写实、海报、信息图、复杂构图最好，约 400 万像素，较慢；提示词直接写句子，会自动扩写）。preset 是画风预设 id：clear 透明透亮、light 光影质感，可不填。",
        {"prompt": S, "size": {"type": "string", "enum": ["square", "portrait", "landscape", "tall", "wide"]},
-        "model": {"type": "string", "enum": ["noobai", "anima29", "qwen21"]}, "count": I, "preset": S}, ["prompt"]),
+        "model": {"type": "string", "enum": ["noobai", "anima29", "qwen21", "h3img"]}, "count": I, "preset": S}, ["prompt"]),
     fn("search_knowledge", "在本地知识库里检索资料，返回最相关的几段原文和出处（文件、行号）。"
        "当前状态里列出了能检索的库和每个库放什么。问题涉及这些库里的内容时先查再回答，回答时注明出处；要看上下文就用 read_file 读出处文件。",
        {"query": {"type": "string", "description": "要查的问题或关键词，写成完整的一句话效果更好"},
@@ -237,7 +237,7 @@ def title(name, a):
         if name == "ocr_image":
             return "识字 · " + _name(a.get("path"))
         if name == "generate_image":
-            return "生图 · " + {"anima29": "Anima 2.9B", "qwen21": "Qwen-Image 2.1"}.get(a.get("model"), "NoobAI")
+            return "生图 · " + {"anima29": "Anima 2.9B", "qwen21": "Qwen-Image 2.1", "h3img": "H3 Image"}.get(a.get("model"), "NoobAI")
         if name == "search_knowledge":
             return "查知识库 · " + str(a.get("query", ""))[:30]
         if name == "read_norm":

@@ -2,7 +2,7 @@
 // 图片：生成（中文描述可先转标签、画风预设、LoRA）、改图（Qwen-Image）、放大（RealESRGAN）；视频：MiniMax H3（带声音，首帧图可选，LoRA 里有加速 LoRA）。
 // 尺寸、张数、秒数可以自定义（下拉的“自定义…”）。
 // 下面是最近生成的图库，跟着当前部分只显示图片或只显示视频。
-import { $, api, emit, esc, fname, on, reconnectNote, settings, toast, watchStream } from './api.js';
+import { $, api, emit, esc, fname, md, on, reconnectNote, settings, toast, watchStream } from './api.js';
 import { confirmBox, popMenu, promptBox } from './ui.js';
 
 const LS = 'img';
@@ -22,26 +22,49 @@ const raw = p => '/api/files/raw?path=' + encodeURIComponent(p);
 async function refresh() {
   info = await api('/api/img/info');
   const s = load();
-  $('#img-model').innerHTML = info.models.map(m => `<option value="${m.id}"${m.ok ? '' : ' disabled'}>${esc(m.name)}${m.ok ? '' : '（没下载）'}</option>`).join('');
-  if (s.model && info.models.some(m => m.id === s.model && m.ok)) $('#img-model').value = s.model;
-  modelHint();
+  modelSelect(s.model);
   vmodelSelect(s.vmodel);
+  writerSelect(s.vwriter);
   presetSelect(s.preset);
   folderSelect();
   gallery(); loraBox();
 }
 
+// 模型下拉：内置的三个，加上用户放进 ComfyUI checkpoints 文件夹的 SDXL 底模（切到图像页时重新扫，放进去不用重启）
+function modelSelect(cur) {
+  $('#img-model').innerHTML = info.models.map(m => `<option value="${esc(m.id)}"${m.ok ? '' : ' disabled'} data-desc="${esc(m.user ? '自己放的底模' : '')}">${esc(m.name)}${m.ok ? '' : '（没下载）'}</option>`).join('');
+  $('#img-model').title = window.I18N?.lang === 'en' ? `Model. Put SDXL checkpoints (.safetensors) in ${info.ckpt_dir}; they show up when you come back to this page`
+    : `模型。把 SDXL 底模（.safetensors）放进 ${info.ckpt_dir}，切回这页就会出现`;
+  if (cur && info.models.some(m => m.id === cur && m.ok)) $('#img-model').value = cur;
+  modelHint();
+}
+
 // Qwen-Image 直接读中文句子：不显示“转成标签”，提示也换掉
 const T2I_HINT = $('#img-prompt').placeholder;
+// H3 Image：同样直接写句子，另有“扩写”开关；按 2048×2048 的面积出图，尺寸下拉里的数字跟着翻倍
 function modelHint() {
-  const q = info.models.find(m => m.id === $('#img-model').value)?.kind === 'qwen';
+  const kind = info.models.find(m => m.id === $('#img-model').value)?.kind;
+  const q = kind === 'qwen' || kind === 'h3img', h3 = kind === 'h3img';
   $('#img-totags').hidden = q;
+  $('#img-enhance').hidden = !h3;
+  $('#img-enhance').classList.toggle('on', load().enhance !== false);
   $('#img-prompt').placeholder = q ? '描述画面，直接写中文句子；画面里要出现的字写在引号里。Ctrl+Enter 生成' : T2I_HINT;
+  for (const o of $('#img-size').options) {
+    o.dataset.base ??= o.textContent;
+    o.textContent = h3 ? o.dataset.base.replace(/(\d+)×(\d+)/, (m, a, b) => `${a * 2}×${b * 2}`) : o.dataset.base;
+  }
 }
 
 function vmodelSelect(cur) {
   $('#img-vmodel').innerHTML = info.video_models.map(m => `<option value="${m.id}"${m.ok ? '' : ' disabled'}>${esc(m.name)}${m.ok ? '' : '（没下载）'}</option>`).join('');
   if (cur && info.video_models.some(m => m.id === cur && m.ok)) $('#img-vmodel').value = cur;
+}
+
+// 视频导演和扩写用的模型（2026-12-05）：常驻小模型在前，然后是对话菜单里的模型；显卡上的写完要先让出显卡
+function writerSelect(cur) {
+  const ws = info.writers || [];
+  $('#img-vwriter').innerHTML = ws.map(w => `<option value="${esc(w.id)}">${esc(w.name)}${w.gpu ? '' : '（常驻）'}</option>`).join('');
+  $('#img-vwriter').value = ws.some(w => w.id === cur) ? cur : info.writer_default;
 }
 
 // “存到”：沙箱\图片（视频是 沙箱\视频）或它下面的子文件夹；最后一项新建。图片和视频各记各的
@@ -61,7 +84,7 @@ const folder = () => $('#img-folder').value || null;
 async function reloadInfo() {
   const d = await api('/api/img/info').catch(() => null);
   if (!d) return;
-  info = d; presetSelect($('#img-preset').value || load().preset); vmodelSelect($('#img-vmodel').value || load().vmodel); folderSelect(); gallery(); loraBox();
+  info = d; modelSelect($('#img-model').value || load().model); presetSelect($('#img-preset').value || load().preset); vmodelSelect($('#img-vmodel').value || load().vmodel); folderSelect(); gallery(); loraBox();
 }
 
 function presetSelect(cur) {
@@ -76,55 +99,142 @@ function note() {
 }
 
 // ---------------------------------------------------------------- LoRA
-// 图片和视频各选各的：[{name, strength}]。只把和当前模型对得上的发出去（看不出类型的也发）。加速 LoRA 也在这里选。
-const lsel = { image: [], video: [] };
+// ---------------------------------------------------------------- LoRA 与参数（2026-11-22）
+// 每个 LoRA 一行：强度滑块；点“参数”展开，可以给它指定步数和 shift（视频）或步数和 CFG（图片），不指定就跟随模型。
+// 几个 LoRA 指定了同一项时，排在上面的生效。最下面一栏是模型自己的参数（视频还有时长）。
+// 每个滑块下的 ▲ 标出默认值：用户“设为默认”存的（服务端 tune.model / tune.lora），没有就是内置的
+// （模型的步数、shift、CFG，时长 5 秒；LoRA 强度 1，已知 LoRA 带自己的步数和 shift）。
+// 当前值：LoRA 的跟着所选列表存在本机（vloras / loras），模型的按模型存在本机（mt）。
+const lsel = { image: [], video: [] };        // [{name, strength, steps?, shift_video?, shift_audio?, cfg?}]
 let loraOpen = false, loraUp = '';            // 面板开着没；正在上传的提示
+const loraExp = new Set();                    // 展开了“参数”的 LoRA（文件名）
+let loraNew = '';                             // 刚加进来的 LoRA：只有它播放淡入动画
 const part = () => isVideo() ? 'video' : 'image';
 const modelOf = m => m === 'video' ? $('#img-vmodel').value : $('#img-model').value;
 const archOf = m => info.model_arch?.[modelOf(m)] || '';
 const loraBy = n => (info.loras || []).find(x => x.name === n);
 const fits = (x, arch) => x && (!x.arch || x.arch === arch);
-const activeLoras = m => lsel[m].filter(x => fits(loraBy(x.name), archOf(m))).map(x => ({ name: x.name, strength: x.strength }));
+const activeItems = m => lsel[m].filter(x => fits(loraBy(x.name), archOf(m)));
+const activeLoras = m => activeItems(m).map(x => ({ name: x.name, strength: x.strength }));
 const nameOf = m => (m === 'video' ? info.video_models : info.models).find(x => x.id === modelOf(m))?.name.replace(/（.*/, '') || '';
+const titleOf = n => loraBy(n)?.title || n;
 function saveLoras() { save({ loras: lsel.image, vloras: lsel.video }); }
 
-// 视频的默认步数：选了加速 LoRA 就是它的步数，否则是模型的
-function vDefaultSteps() {
-  const k = activeLoras('video').map(x => loraBy(x.name)?.steps).filter(Boolean);
-  return k.length ? Math.min(...k) : info.video_steps?.[$('#img-vmodel').value] || '';
+const F = {
+  strength: { label: '强度', min: -1, max: 2, step: 0.05, lo: -2, hi: 2, unit: '' },
+  secs: { label: '时长', min: 1, max: 20, step: 1, lo: 1, hi: 20, unit: '秒' },
+  steps: { label: '步数', min: 1, max: 40, step: 1, lo: 1, hi: 100, unit: '步' },
+  shift_video: { label: '画面 shift', min: 1, max: 20, step: 0.5, lo: 0.5, hi: 30, unit: '' },
+  shift_audio: { label: '声音 shift', min: 1, max: 10, step: 0.5, lo: 0.5, hi: 30, unit: '' },
+  cfg: { label: 'CFG', min: 0, max: 15, step: 0.5, lo: 0, hi: 30, unit: '' },
+};
+const MODEL_F = { video: ['secs', 'steps', 'shift_video', 'shift_audio'], image: ['steps', 'cfg'] };
+const LORA_F = { video: ['steps', 'shift_video', 'shift_audio'], image: ['steps', 'cfg'] };
+const ITEM_F = ['strength', 'steps', 'shift_video', 'shift_audio', 'cfg'];
+const tune = () => info.tune || { model: {}, lora: {} };
+
+function modelBuiltin(m) {
+  if (m === 'video') return { ...(info.video_base?.[modelOf(m)] || { secs: 5, steps: 20, shift_video: 12, shift_audio: 3 }) };
+  const d = info.image_defaults?.[modelOf(m)] || {};
+  return { steps: d.steps, cfg: d.cfg };
 }
+const modelDef = m => ({ ...modelBuiltin(m), ...(tune().model[modelOf(m)] || {}) });
+const modelCur = m => ({ ...modelDef(m), ...(load().mt?.[modelOf(m)] || {}) });
+function modelSet(m, patch) { const mt = { ...(load().mt || {}) }; mt[modelOf(m)] = { ...(mt[modelOf(m)] || {}), ...patch }; save({ mt }); }
+function modelReset(m) { const mt = { ...(load().mt || {}) }; delete mt[modelOf(m)]; save({ mt }); }
+function loraBuiltin(name) {
+  const L = loraBy(name) || {}, d = { strength: 1 };
+  if (L.steps) d.steps = L.steps;
+  if (L.shift) { d.shift_video = L.shift[0]; d.shift_audio = L.shift[1]; }
+  return d;
+}
+// 用户设的默认是整套（包括“不指定步数”），有就整个替换内置的
+const loraDef = name => ({ strength: 1, ...(tune().lora[name] || loraBuiltin(name)) });
+const newItem = name => ({ name, ...loraDef(name), _t: 1 });
+const itemVals = x => Object.fromEntries(ITEM_F.filter(k => x[k] != null).map(k => [k, x[k]]));
+const sameVals = (a, b) => [...new Set([...Object.keys(a), ...Object.keys(b)])].every(k => (a[k] == null && b[k] == null) || +a[k] === +b[k]);
+
+// 实际用的值：模型的，再被 LoRA 指定的覆盖（排在上面的优先）。from 记下每一项是哪个 LoRA 定的
+function effective(m) {
+  const v = modelCur(m), from = {};
+  for (const k of LORA_F[m]) {
+    const x = activeItems(m).find(i => i[k] != null);
+    if (x) { v[k] = x[k]; from[k] = x.name; }
+  }
+  return { v, from };
+}
+const params = m => { const { v } = effective(m); return Object.fromEntries(MODEL_F[m].map(k => [k, v[k]])); };
+
+const fmt = (k, v) => v == null ? '' : F[k].step < 1 ? String(+(+v).toFixed(2)) : String(v);
+// 一行滑块：标签 | 滑块（▲ 标出默认值）| 数字框带单位 | 可选的 ×（去掉 LoRA 的这一项）
+function slider(scope, k, cur, def, opts = {}) {
+  const f = F[k], pct = (Math.min(f.max, Math.max(f.min, def ?? f.min)) - f.min) / (f.max - f.min) * 100;
+  const mark = def == null ? '' :
+    `<i class="vt-def" style="left:calc(${pct.toFixed(2)}% + ${(7 - pct * 0.14).toFixed(2)}px)" title="默认 ${fmt(k, def)}${f.unit ? ' ' + f.unit : ''}"></i>`;
+  return `<div class="vt-row${opts.dim ? ' dim' : ''}" data-scope="${scope}" data-f="${k}"${opts.dim ? ` title="${esc(opts.dim)}"` : ''}>
+    <span class="vt-lb">${f.label}${opts.dim ? '<em>未生效</em>' : ''}</span>
+    <span class="vt-track"><input type="range" min="${f.min}" max="${f.max}" step="${f.step}" value="${cur ?? f.min}" data-r>${mark}</span>
+    <label class="vt-v"><input value="${fmt(k, cur)}" data-n inputmode="decimal">${f.unit ? `<span>${f.unit}</span>` : ''}</label>
+    ${opts.rm ? `<button type="button" class="vt-x" data-rm-f title="不再指定，跟随模型">×</button>` : '<span></span>'}</div>`;
+}
+const dot = (cur, def) => sameVals(cur, def) ? '' : '<i class="lp-dot" title="和默认值不同"></i>';
+const ico = (id, title, attr, extra = '', cls = '') => `<button type="button" class="icon-btn lp-ib${cls ? ' ' + cls : ''}" ${attr} title="${title}">${id.startsWith('#') ? `<svg class="i"><use href="${id}"/></svg>` : id}${extra}</button>`;
 
 function loraBtns() {
   for (const [id, m] of [['#img-lora-btn', 'image'], ['#img-vlora-btn', 'video']]) {
     const n = activeLoras(m).length;
     $(id).textContent = n ? `LoRA · ${n}` : 'LoRA'; $(id).classList.toggle('on', n > 0);
   }
+  const v = effective('video').v;
+  $('#img-vtune-btn').textContent = `${v.secs} 秒 · ${v.steps} 步`;
 }
 
 function loraBox() {
   loraBtns();
   const box = $('#img-lora-box'), card = $('#img-lora-card');
   box.classList.toggle('open', loraOpen && ['t2i', 'video'].includes(tab));
-  const m = part(), arch = archOf(m);
+  const m = part(), arch = archOf(m), eff = effective(m);
   const rows = lsel[m].map((x, k) => {
     const L = loraBy(x.name), bad = !L ? '文件缺失' : !fits(L, arch) ? '与模型不匹配' : '';
-    const trig = L?.triggers?.length ? `<div class="lora-sub">触发词 ${L.triggers.map(t => `<button type="button" class="tag" data-trig="${esc(t)}" title="加进提示词">${esc(t)}</button>`).join('')}</div>` : '';
-    return `<div class="lora-row${bad ? ' bad' : ''}" data-k="${k}">
-      <div class="lora-main"><span class="lora-name" title="${esc(x.name)}">${esc(L?.title || x.name)}</span>
+    const def = loraDef(x.name), open = loraExp.has(x.name);
+    const set = LORA_F[m].filter(f => x[f] != null);
+    const trig = L?.triggers?.length ? `<div class="lp-trig">${L.triggers.map(t => `<button type="button" class="tag" data-trig="${esc(t)}" title="加进提示词">${esc(t)}</button>`).join('')}</div>` : '';
+    const ps = set.map(f => {
+      const by = eff.from[f];
+      return slider(k, f, x[f], def[f] ?? null, { rm: true, dim: by && by !== x.name && !bad ? `被上面的「${titleOf(by)}」覆盖` : '' });
+    }).join('');
+    const adds = LORA_F[m].filter(f => x[f] == null).map(f => `<button type="button" class="lp-add" data-add-f="${f}">+ ${F[f].label}</button>`).join('');
+    return `<div class="lp-lora${bad ? ' bad' : ''}${x.name === loraNew ? ' new' : ''}" data-k="${k}">
+      <div class="lp-top"><span class="lora-name" title="${esc(x.name)}">${esc(L?.title || x.name)}</span>${dot(itemVals(x), itemVals(def))}
         ${bad ? `<span class="err-line">${bad}</span>` : ''}<span class="sp"></span>
-        <input type="range" min="-1" max="2" step="0.05" value="${x.strength}" data-st title="强度">
-        <input class="ctl-in num" value="${x.strength}" data-stn inputmode="decimal" title="强度">
-        <button type="button" class="btn sm" data-lora-del>移除</button></div>${trig}</div>`;
+        ${ico('#ic-set', '参数：给这个 LoRA 指定' + (m === 'video' ? '步数、shift' : '步数、CFG'), 'data-lora-exp', set.length ? `<b class="lp-n">${set.length}</b>` : '', open ? 'on' : '')}
+        ${ico('⋯', '默认值', `data-menu="${k}"`)}${ico('×', '移除', 'data-lora-del')}</div>
+      ${slider(k, 'strength', x.strength, def.strength)}
+      ${open ? `<div class="lp-params">${ps}${adds ? `<div class="lp-adds">${ps ? '' : '<span class="hint">不指定的跟随模型</span>'}${adds}</div>` : ''}</div>` : ''}${trig}</div>`;
   }).join('');
-  const d = m === 'image' ? info.image_defaults?.[modelOf('image')] || {} : { steps: vDefaultSteps() };
-  const s = load();
-  card.innerHTML = `<div class="lora-head"><b>LoRA</b><span class="sp"></span>
-      <button type="button" class="btn sm" data-lora-add>添加</button><button type="button" class="btn sm" data-lora-open title="${esc(info.lora_dir || '')}">文件夹</button>
-      <button type="button" class="btn sm" data-lora-refresh>刷新</button></div>
-    ${rows || `<div class="lora-sub">${loraUp ? '' : '未选择。可把 .safetensors 拖到这里'}</div>`}
-    ${loraUp ? `<div class="lora-sub"><span class="spin"></span> ${esc(loraUp)}</div>` : ''}
-    <div class="lora-tune">步数<input class="ctl-in num" id="img-lsteps" placeholder="${esc(d.steps ?? '')}" value="${esc(s[m === 'video' ? 'vsteps' : 'steps'] ?? '')}" inputmode="numeric">
-      ${m === 'image' ? `CFG<input class="ctl-in num" id="img-lcfg" placeholder="${esc(d.cfg ?? '')}" value="${esc(s.cfg ?? '')}" inputmode="decimal">` : ''}</div>`;
+  // 模型一栏：被 LoRA 决定的项不显示
+  const md = modelDef(m), mc = modelCur(m), own = MODEL_F[m].filter(f => !eff.from[f]);
+  const pick = (o, fs) => fs.reduce((r, f) => (r[f] = o[f], r), {});
+  card.innerHTML = `<div class="lp-head"><b>LoRA 与参数</b><span class="hint">▲ 默认值</span><span class="sp"></span>
+      ${ico('#ic-plus', '添加 LoRA', 'data-lora-add')}${ico('#ic-dir', '打开 LoRA 文件夹：' + esc(info.lora_dir || ''), 'data-lora-open')}${ico('#ic-refresh', '重新读取 LoRA', 'data-lora-refresh')}</div>
+    ${rows || (loraUp ? '' : `<div class="lp-empty">没有选 LoRA。点 + 添加，或把 .safetensors 拖到这里</div>`)}
+    ${loraUp ? `<div class="lp-empty"><span class="spin"></span> ${esc(loraUp)}</div>` : ''}
+    ${own.length ? `<div class="lp-model"><div class="lp-top"><span class="lp-mt">模型 · ${esc(nameOf(m))}</span>${dot(pick(mc, own), pick(md, own))}<span class="sp"></span>
+      ${ico('⋯', '默认值', 'data-menu="m"')}</div>${own.map(f => slider('m', f, mc[f], md[f])).join('')}</div>` : ''}`;
+  loraNew = '';
+}
+
+// ⋯ 菜单：恢复默认、设为默认、用内置默认（用不上的灰掉）
+function tuneMenu(btn, m, scope) {
+  const isM = scope === 'm', x = isM ? null : lsel[m][+scope];
+  const cur = isM ? MODEL_F[m].reduce((o, f) => (o[f] = modelCur(m)[f], o), {}) : itemVals(x);
+  const def = isM ? MODEL_F[m].reduce((o, f) => (o[f] = modelDef(m)[f], o), {}) : itemVals(loraDef(x.name));
+  const mine = isM ? !!tune().model[modelOf(m)] : !!tune().lora[x.name], same = sameVals(cur, def);
+  popMenu(btn, [
+    { value: 'reset', label: '恢复默认', desc: '当前值拉回 ▲ 的位置', off: same },
+    { value: 'save', label: '设为默认', desc: '存成' + (isM ? '这个模型' : '这个 LoRA') + '的默认，换设备也一样', off: same },
+    { value: 'clear', label: '用内置默认', desc: '删掉你设的默认', off: !mine },
+  ], v => tuneAct(m, v, scope), { title: isM ? nameOf(m) : titleOf(x.name) });
 }
 
 function loraAdd(btn) {
@@ -132,7 +242,7 @@ function loraAdd(btn) {
   const list = (info.loras || []).filter(x => fits(x, arch) && !have.has(x.name));
   if (!list.length) { toast('没有可添加的 LoRA'); return; }
   popMenu(btn, list.map(x => ({ value: x.name, label: x.title, desc: [x.arch ? x.arch_name : '类型未知', x.size_mb + ' MB'].join(' · ') })),
-    v => { lsel[m].push({ name: v, strength: 1 }); saveLoras(); loraBox(); }, { title: '添加 LoRA' });
+    v => { lsel[m].push(newItem(v)); loraNew = v; saveLoras(); loraBox(); }, { title: '添加 LoRA' });
 }
 
 function loraUpload(files) {
@@ -147,7 +257,7 @@ function loraUpload(files) {
     if (x.status !== 200) { toast(r.detail || '保存失败', 4500); loraBox(); return; }
     info.loras = r.loras;
     const L = loraBy(r.name), m = part();
-    if (fits(L, archOf(m))) { lsel[m].push({ name: r.name, strength: 1 }); saveLoras(); toast('已添加'); }
+    if (fits(L, archOf(m))) { lsel[m].push(newItem(r.name)); loraNew = r.name; saveLoras(); toast('已添加'); }
     else toast('已保存，但与当前模型不匹配', 4000);
     loraBox();
   };
@@ -156,35 +266,67 @@ function loraUpload(files) {
   x.send(f);
 }
 
+// 从记录填回（“再来一次”）：LoRA 按记录的强度，记录里的步数、shift、CFG 填到实际决定它的地方（指定了它的 LoRA，或者模型）
+function fillFrom(m, rec) {
+  const { from } = effective(m);
+  const mp = {};
+  for (const f of MODEL_F[m]) {
+    const v = f === 'secs' ? rec.length : rec[f];
+    if (v == null) continue;
+    const x = from[f] && lsel[m].find(i => i.name === from[f]);
+    if (x) x[f] = v; else mp[f] = v;
+  }
+  if (Object.keys(mp).length) modelSet(m, mp);
+  saveLoras();
+}
+
 function initLora() {
   const s = load();
-  lsel.image = Array.isArray(s.loras) ? s.loras : [];
-  lsel.video = Array.isArray(s.vloras) ? s.vloras : (info.loras || []).filter(x => x.arch === 'h3' && x.steps).map(x => ({ name: x.name, strength: 1 }));   // 第一次用：默认开着加速 LoRA
-  for (const id of ['#img-lora-btn', '#img-vlora-btn']) $(id).onclick = () => { loraOpen = !loraOpen; loraBox(); };
+  // 以前存的是 {name, strength}：补上这个 LoRA 的默认参数（加速 LoRA 的步数、shift 以前是自动带的）
+  const up = x => x._t ? x : { ...newItem(x.name), strength: x.strength ?? 1 };
+  lsel.image = (Array.isArray(s.loras) ? s.loras : []).map(up);
+  lsel.video = Array.isArray(s.vloras) ? s.vloras.map(up)
+    : (info.loras || []).filter(x => x.arch === 'h3' && x.steps).map(x => newItem(x.name));     // 第一次用：默认开着加速 LoRA
+  if ((s.steps || s.cfg) && !s.mt) modelSet('image', { ...(s.steps ? { steps: +s.steps } : {}), ...(s.cfg ? { cfg: +s.cfg } : {}) });   // 以前图片的步数、CFG 输入框
+  saveLoras();
+  for (const id of ['#img-lora-btn', '#img-vlora-btn', '#img-vtune-btn']) $(id).onclick = () => { loraOpen = !loraOpen; loraBox(); };
   const box = $('#img-lora-card');
   box.addEventListener('click', e => {
     const t = e.target, m = part();
+    const mb = t.closest('[data-menu]');
+    if (mb) { tuneMenu(mb, m, mb.dataset.menu); return; }
+    const af = t.closest('[data-add-f]'), rf = t.closest('[data-rm-f]');
+    if (af || rf) {             // 给 LoRA 加上 / 去掉某一项（加上时从当前实际用的值开始）
+      const x = lsel[m][+t.closest('.lp-lora').dataset.k];
+      if (af) x[af.dataset.addF] = effective(m).v[af.dataset.addF]; else delete x[rf.closest('.vt-row').dataset.f];
+      saveLoras(); loraBox(); return;
+    }
     if (t.closest('[data-lora-add]')) loraAdd(t.closest('button'));
     else if (t.closest('[data-lora-refresh]')) reloadInfo().then(() => toast(`${(info.loras || []).length} 个 LoRA`));
     else if (t.closest('[data-lora-open]')) api('/api/img/loras/open', { method: 'POST' }).catch(err => toast(err.message));
-    else if (t.closest('[data-lora-del]')) { lsel[m].splice(+t.closest('.lora-row').dataset.k, 1); saveLoras(); loraBox(); }
+    else if (t.closest('[data-lora-del]')) { lsel[m].splice(+t.closest('.lp-lora').dataset.k, 1); saveLoras(); loraBox(); }
+    else if (t.closest('[data-lora-exp]')) { const n = lsel[m][+t.closest('.lp-lora').dataset.k].name; loraExp.has(n) ? loraExp.delete(n) : loraExp.add(n); loraBox(); }
     else if (t.closest('[data-trig]')) {
       const ta = $(isVideo() ? '#img-vid-text' : '#img-prompt'), w = t.closest('[data-trig]').dataset.trig;
       if (!ta.value.includes(w)) { ta.value = ta.value.trim() ? ta.value.trim().replace(/[,，]$/, '') + ', ' + w : w; ta.dispatchEvent(new Event('input')); }
       ta.focus();
     }
   });
+  // 拖动时只改值和旁边的数字框（不重画面板，免得打断拖动）；松手（change）再重画，更新“覆盖”说明和按钮
   box.addEventListener('input', e => {
-    const t = e.target, row = t.closest('.lora-row'), m = part();
-    if (row && (t.matches('[data-st]') || t.matches('[data-stn]'))) {
-      const v = Math.max(-2, Math.min(2, parseFloat(t.value)));
-      if (isNaN(v)) return;
-      lsel[m][+row.dataset.k].strength = Math.round(v * 100) / 100; saveLoras();
-      if (t.matches('[data-st]')) row.querySelector('[data-stn]').value = lsel[m][+row.dataset.k].strength; else row.querySelector('[data-st]').value = v;
-      loraBtns();
-    }
-    if (t.id === 'img-lsteps') save({ [m === 'video' ? 'vsteps' : 'steps']: t.value.trim() });
-    if (t.id === 'img-lcfg') save({ cfg: t.value.trim() });
+    const t = e.target, row = t.closest('.vt-row');
+    if (!row || !(t.matches('[data-r]') || t.matches('[data-n]'))) return;
+    const m = part(), f = row.dataset.f, spec = F[f], v = parseFloat(t.value);
+    if (isNaN(v)) return;
+    let val = Math.min(t.matches('[data-n]') ? spec.hi : spec.max, Math.max(t.matches('[data-n]') ? spec.lo : spec.min, v));
+    val = spec.step < 1 ? Math.round(val * 100) / 100 : Math.round(val);
+    if (row.dataset.scope === 'm') modelSet(m, { [f]: val });
+    else { lsel[m][+row.dataset.scope][f] = val; saveLoras(); }
+    if (t.matches('[data-r]')) row.querySelector('[data-n]').value = fmt(f, val); else row.querySelector('[data-r]').value = val;
+    loraBtns();
+  });
+  box.addEventListener('change', e => {
+    if (e.target.closest('.vt-row')) loraBox();
   });
   box.addEventListener('dragover', e => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); box.classList.add('over'); } });
   box.addEventListener('dragleave', () => box.classList.remove('over'));
@@ -193,6 +335,26 @@ function initLora() {
   $('#img-model').addEventListener('change', modelHint);
   $('#img-vmodel').addEventListener('change', loraBox);
 }
+
+// 恢复默认、设为默认、用内置默认。scope 是 m（模型）或 LoRA 在列表里的下标
+async function tuneAct(m, act, scope) {
+  const isM = scope === 'm', x = isM ? null : lsel[m][+scope];
+  if (act === 'reset') {
+    if (isM) modelReset(m); else { Object.keys(x).forEach(k => ITEM_F.includes(k) && delete x[k]); Object.assign(x, loraDef(x.name)); saveLoras(); }
+    loraBox(); return;
+  }
+  const body = isM ? { scope: 'model', key: modelOf(m), values: act === 'clear' ? null : MODEL_F[m].reduce((o, f) => (o[f] = modelCur(m)[f], o), {}) }
+    : { scope: 'lora', key: x.name, values: act === 'clear' ? null : itemVals(x) };
+  try {
+    const r = await api('/api/img/tune', { method: 'PUT', body });
+    info.tune = r.tune;
+    if (act === 'clear') { if (isM) modelReset(m); else { Object.keys(x).forEach(k => ITEM_F.includes(k) && delete x[k]); Object.assign(x, loraDef(x.name)); saveLoras(); } }
+    else if (isM) modelReset(m);          // 存成默认后，当前值就等于默认
+    loraBox();
+    toast(act === 'clear' ? '已回到内置默认' : isM ? `已设为 ${nameOf(m)} 的默认` : `已设为「${titleOf(x.name)}」的默认`);
+  } catch (err) { toast(err.message, 4000); }
+}
+
 // ---------------------------------------------------------------- 自定义尺寸、张数、秒数
 // 下拉最后一项“自定义…”：弹框填值，填好的值作为新选项留在下拉里。尺寸存成“宽x高”，按模型要求取整
 function wh(v, lo, hi, step) {
@@ -205,7 +367,6 @@ const CUSTOM = {
   '#img-size': { ask: '尺寸（宽×高）', ph: '1024×1536', parse: v => wh(v, 512, 2048, 64), label: v => v.replace('x', '×') },
   '#img-count': { ask: '张数（1～16）', ph: '6', parse: v => int(v, 1, 16), label: v => v + ' 张' },
   '#img-vsize': { ask: '尺寸（宽×高）', ph: '768×768', parse: v => wh(v, 256, 1280, 32), label: v => v.replace('x', '×') },
-  '#img-vsecs': { ask: '秒数（1～20）', ph: '8', parse: v => int(v, 1, 20), label: v => v + ' 秒' },
 };
 function setOpt(sel, v) {
   if (v == null || v === '' || v === '*custom') return;
@@ -244,7 +405,7 @@ function vcard(r) {
   const mname = (info.video_models.find(m => m.id === (r.model === 'h3turbo' ? 'h3' : r.model))?.name.replace(/（.*/, '') || r.model) +
     (fast ? ' 加速' : '') + (ls.length > fast ? ` + LoRA ${ls.length - fast}` : '');
   const meta = [mname, r.size, r.length ? r.length + ' 秒' : '',
-                r.first_frame ? '有首帧' : '', r.secs != null ? '用时 ' + r.secs + ' 秒' : ''].filter(Boolean).join(' · ');
+                r.refs?.length ? r.refs.map(x => ROLE[x] || x).join(' + ') : r.first_frame ? '有首帧' : '', r.secs != null ? '用时 ' + r.secs + ' 秒' : ''].filter(Boolean).join(' · ');
   // 缩略图：鼠标移上去静音预览，点一下在右边播放（有完整的进度条、音量）
   return `<div class="card" title="${esc(r.prompt || '')}"><div class="vthumb" data-vpath="${esc(r.path)}"><video src="${raw(r.path)}" muted loop preload="metadata" playsinline></video>
     <svg class="i vplay"><use href="#ic-play"/></svg></div>
@@ -290,7 +451,7 @@ function status(html) { $('#img-status').innerHTML = html; }
 
 function onEvent(ev) {
   if (ev.type === 'status') status(`<div><span class="spin"></span> ${esc(ev.text)}</div>`);
-  else if (ev.type === 'tags') { status(`<div>转成的标签：</div><div class="tags">${esc(ev.text)}</div>`); }
+  else if (ev.type === 'tags') { status(`<div>${ev.label === 'expand' ? '扩写结果：' : '转成的标签：'}</div><div class="tags">${esc(ev.text)}</div>`); }
   else if (ev.type === 'start') {
     const prev = $('#img-status').querySelector('.tags')?.outerHTML || '';
     status(`${prev}<div>${esc(ev.model)}${ev.size ? ' · ' + esc(ev.size) : ''}${jobKind === 'video' ? '' : ` · 共 ${ev.n} 张`}</div>` +
@@ -336,18 +497,115 @@ async function start(body) {
   } catch (e) { status(`<div class="err-line">${esc(e.message)}</div>`); }
 }
 
+// 片长装不下脚本里写的镜头时间时要多长（和后端 image.script_secs 同一套：离片尾不到 1 秒就算装不下）；装得下返回 0。
+// 2026-12-05：脚本按 10 秒排、片长 5 秒，镜头被压缩，四个季节只拍出三个
+const SHOT_AT = /^\s*[[【]\s*(?:镜头|shot)\s*\d+\s*(?:(?:[,，:：@]|\bat\b|从)?\s*(\d+(?:\.\d+)?)\s*(?:秒|s|secs?|seconds?)?\s*(?:开始|起)?)?\s*[\]】]/gim;
+function scriptNeed(text, cur) {
+  const marks = [...text.matchAll(SHOT_AT)];
+  const starts = marks.slice(1).map(m => m[1]).filter(x => x != null).map(Number);
+  if (marks.length < 2 || !starts.length) return 0;
+  const a = Math.max(5, Math.round(cur * 24)), dur = (a + ((5 - a % 17) % 17 + 17) % 17) / 24, last = Math.max(...starts);
+  if (last <= dur - 1) return 0;
+  return Math.min(20, Math.ceil(last + Math.max(1.5, last / (marks.length - 1))));
+}
+
+async function vidGo() {
+  const cur = params('video').secs, need = scriptNeed($('#img-vid-text').value, cur);
+  if (need) {
+    if (!await confirmBox(`片长改成 ${need} 秒？`, `脚本里的镜头排到了 ${need} 秒左右，现在片长只有 ${cur} 秒，不改的话镜头会被压缩、平均分配。想按 ${cur} 秒拍，就把脚本里的秒数改小或者删掉。`,
+      { ok: `改成 ${need} 秒并生成`, cancel: '先不生成' })) return;
+    modelSet('video', { secs: need }); loraBtns();
+  }
+  start(vidBody());
+}
+
 function vidBody() {
-  const seed = $('#img-vseed').value.trim(), s = src.vid;
-  return { kind: 'video', prompt: $('#img-vid-text').value, model: $('#img-vmodel').value, size: $('#img-vsize').value, secs: +$('#img-vsecs').value,
-           seed: seed === '' ? null : +seed, folder: folder(), loras: activeLoras('video'), steps: numOrNull(load().vsteps),
-           ...(s ? (s.path ? { path: s.path } : { image: s.data }) : {}) };
+  const seed = $('#img-vseed').value.trim();
+  return { kind: 'video', prompt: $('#img-vid-text').value, model: $('#img-vmodel').value, size: $('#img-vsize').value, ...params('video'),
+           seed: seed === '' ? null : +seed, folder: folder(), loras: activeLoras('video'), enhance: load().venhance !== false,
+           writer: $('#img-vwriter').value,
+           ...(vrefs.length ? { refs: vrefs.map(x => ({ ...(x.path ? { path: x.path } : { image: x.data }), role: x.role })) } : {}) };
+}
+
+// ---------------------------------------------------------------- 视频的图：首帧、尾帧，或只当参考（2026-11-22）
+// 最多 9 张，顺序就是描述里的 <图N>（英文写 <Picture N>）。有“参考”的图后端走官方全参考模式，只有首尾帧照旧图生视频。
+const MAX_VREFS = 9;
+const vrefs = [];            // [{path} 或 {data}, url, role: 'first' | 'last' | 'ref'}]
+const ROLE = { first: '首帧', last: '尾帧', ref: '参考' };
+const TAG_RE = /([<[【]\s*(?:图片?|picture|pic|image|img)\s*)(\d+)(\s*[>\]】])|(@\s*(?:图片?|picture|pic|image|img)\s*)(\d+)/gi;
+const vfile = Object.assign(document.createElement('input'), { type: 'file', accept: 'image/*', multiple: true });
+
+function addVref(s) {
+  if (vrefs.length >= MAX_VREFS) { toast(`最多 ${MAX_VREFS} 张`); return; }
+  vrefs.push({ ...s, role: vrefs.length ? 'ref' : 'first' });       // 第一张默认当首帧（和以前一样），后面的默认当参考
+  renderVrefs();
+}
+
+function renderVrefs() {
+  const box = document.querySelector('.img-src[data-src="vid"]');
+  box.classList.toggle('has', vrefs.length > 0);
+  if (!vrefs.length) {
+    box.innerHTML = `<div class="ocr-empty"><div title="可选，最多 ${MAX_VREFS} 张。第一张默认当首帧；也可以设成尾帧，或只当参考（人物、场景、画风），在描述里用 &lt;图1&gt; 指代">参考图</div>
+      <div class="vr-acts"><button class="btn" data-vref-pick>选择图片</button>${viewFile ? `<button class="btn" data-use-view="vid">用右边打开的图片</button>` : ''}</div></div>`;
+    return;
+  }
+  const full = vrefs.some(x => x.role === 'ref');
+  const hint = full ? '有参考图：按官方的全参考模式生成。在描述里用 &lt;图1&gt;、&lt;图2&gt; 说清每张图怎么用，点图就能插入'
+    : vrefs.length === 1 ? (vrefs[0].role === 'first' ? '图生视频：从这张图开始' : '视频最后落在这张图上') : '从首帧过渡到尾帧';
+  box.innerHTML = `<div class="vr-list">${vrefs.map((x, i) => `
+    <div class="vr" data-i="${i}">
+      <img src="${esc(x.url)}" alt="" data-vref-tag title="点一下把 <图${i + 1}> 加进描述">
+      <b class="vr-n">图${i + 1}</b>
+      <button type="button" class="vr-x" data-vref-del title="移除">×</button>
+      <button type="button" class="vr-role ${x.role}" data-vref-role title="这张图的用途">${ROLE[x.role]}<i>▾</i></button>
+    </div>`).join('')}
+    ${vrefs.length < MAX_VREFS ? `<button type="button" class="vr vr-add" data-vref-pick title="添加图片（也可以粘贴、拖进来）"><svg class="i"><use href="#ic-plus"/></svg></button>` : ''}</div>
+    <div class="vid-hint">${hint}</div>`;
+}
+
+function vrefRole(btn, i) {
+  const x = vrefs[i];
+  popMenu(btn, [
+    { value: 'first', label: '首帧', desc: '视频从这张图开始', on: x.role === 'first' },
+    { value: 'last', label: '尾帧', desc: '视频最后落在这张图上', on: x.role === 'last' },
+    { value: 'ref', label: '参考', desc: '只借人物、场景或画风，在描述里用 <图N> 说怎么用', on: x.role === 'ref' },
+  ], v => {
+    if (v !== 'ref') vrefs.forEach(y => { if (y !== x && y.role === v) y.role = 'ref'; });     // 首帧、尾帧各一张
+    x.role = v; renderVrefs();
+  }, { title: `图${i + 1} 的用途` });
+}
+
+// 把 <图N> 插到光标处：描述是纯英文（或英文界面、还空着）就插 <Picture N>
+function vrefTag(i) {
+  const ta = $('#img-vid-text'), v = ta.value;
+  const en = v.trim() ? !/[぀-ヿ一-鿿]/.test(v) : window.I18N?.lang === 'en';
+  const tag = en ? `<Picture ${i + 1}>` : `<图${i + 1}>`;
+  const a = ta.selectionStart ?? v.length, b = ta.selectionEnd ?? v.length;
+  ta.value = v.slice(0, a) + tag + v.slice(b);
+  ta.focus(); ta.setSelectionRange(a + tag.length, a + tag.length);
+  ta.dispatchEvent(new Event('input'));
+}
+
+// 移除第 i 张：描述里后面的编号跟着减一；被移除的那张还被提到就提醒一下
+function vrefDel(i) {
+  vrefs.splice(i, 1);
+  const ta = $('#img-vid-text'), n = i + 1;
+  let hit = false;
+  ta.value = ta.value.replace(TAG_RE, (m, a, k1, c, at, k2) => {
+    const k = +(k1 || k2);
+    if (k === n) { hit = true; return m; }
+    return k > n ? (a ? a + (k - 1) + c : at + (k - 1)) : m;
+  });
+  ta.dispatchEvent(new Event('input'));
+  renderVrefs();
+  if (hit) toast(`描述里还提到了图${n}，记得改一下`, 3500);
 }
 
 function genBody(extra = {}) {
   const seed = $('#img-seed').value.trim();
   return { kind: 't2i', prompt: $('#img-prompt').value, model: $('#img-model').value, preset: $('#img-preset').value || null,
            size: $('#img-size').value, count: +$('#img-count').value, seed: seed === '' ? null : +seed, folder: folder(),
-           loras: activeLoras('image'), steps: numOrNull(load().steps), cfg: numOrNull(load().cfg), ...extra };
+           loras: activeLoras('image'), ...params('image'), enhance: load().enhance !== false, ...extra };
 }
 
 function srcBody(which) {
@@ -361,10 +619,9 @@ function setSrc(which, s) {
   src[which] = s;
   const box = document.querySelector(`.img-src[data-src="${which}"]`);
   box.classList.toggle('has', !!s);
-  if (which === 'vid') {        // 视频的首帧图可以不放
-    box.innerHTML = s ? `<img src="${esc(s.url)}" alt=""><div class="vid-hint"><button class="btn sm" data-clear-vid>不用首帧</button></div>` :
-      `<div class="ocr-empty"><div>首帧图（可选）：粘贴或拖入</div>
-       ${viewFile ? `<button class="btn" data-use-view="vid">用右边打开的图片</button>` : ''}</div>`;
+  if (which === 'vid') {        // 视频的图：多张，见 addVref
+    src.vid = null;
+    if (s) addVref(s); else renderVrefs();
     return;
   }
   box.innerHTML = s ? `<img src="${esc(s.url)}" alt="">` :
@@ -397,6 +654,129 @@ function switchTab(t) {
   if (was !== isVideo()) { folderSelect(); gallery(); }
   if (info.loras) loraBox();
   emit('img-mode', isVideo() ? 'video' : 'image');      // 左边文件管理器跟着换到 沙箱\视频 / 沙箱\图片
+  dirShow();
+}
+
+// ---------------------------------------------------------------- 视频导演侧栏（2026-12-05）
+// 多轮对话改分镜：每轮把对话、描述框里当前的脚本、片长、尺寸、图的用途发给 /api/img/director；
+// 回复走任务事件流，导演说的话边写边显示，<分镜> 里的脚本写完后整段换进描述框（insertText，Ctrl+Z 能撤回）。对话记在本机。
+let dirJob = null, dirES = null;
+const dirMsgs = () => load().dirMsgs || [];
+const dirSave = msgs => save({ dirMsgs: msgs.slice(-40) });
+const SHOT_MARK = /^\s*[[【]\s*(?:镜头|shot)\s*\d+/gim;
+const noteOf = t => { const i = t.search(/<\s*分镜\s*>/); return i < 0 ? t : t.slice(0, i); };   // 流式中只显示 <分镜> 前面的话
+
+function dirShow() {
+  const on = isVideo() && load().dirOpen === true;
+  $('#img-dir').hidden = !on;
+  $('#mod-img').classList.toggle('dir-on', on);
+  $('#img-vdirect').classList.toggle('primary', on);
+  if (on) dirRender();
+}
+
+function dirRender() {
+  const msgs = dirMsgs(), list = $('#img-dir-list');
+  if (!msgs.length) { list.innerHTML = '<div class="vdir-empty">说一句想法开始</div>'; return; }
+  const cur = $('#img-vid-text').value.trim();
+  let v = 0;
+  list.innerHTML = msgs.map((m, i) => {
+    if (m.role === 'user') return `<div class="u">${esc(m.text)}</div>`;
+    const say = (m.pending ? noteOf(m.text) : m.text).trim();
+    let body = say ? `<div class="md-body">${m.err ? esc(say) : md(say)}</div>` : '';
+    if (m.pending) body += /<\s*分镜/.test(m.text) ? '<div class="vd-ver"><span class="spin"></span>写分镜中……</div>' : say ? '' : '<span class="spin"></span>';
+    if (m.script) {
+      v += 1;
+      const n = (m.script.match(SHOT_MARK) || []).length || 1, same = m.script.trim() === cur;
+      body += `<div class="vd-ver${same ? ' cur' : ''}">分镜 v${v} · ${n} 个镜头${same ? ' · 当前' : ` <button class="btn sm" data-dir-use="${i}">用这版</button>`}</div>`;
+    }
+    // 每条回复标出是哪个模型（中途可以换模型）
+    return `<div class="a${m.err ? ' err' : ''}">${m.name ? `<div class="who">${esc(m.name)}</div>` : ''}${body}</div>`;
+  }).join('');
+  list.scrollTop = list.scrollHeight;
+}
+
+function setScript(text) {
+  const ta = $('#img-vid-text');
+  ta.focus(); ta.select();
+  if (!document.execCommand('insertText', false, text)) ta.value = text;
+  ta.setSelectionRange(0, 0); ta.scrollTop = 0;
+  ta.dispatchEvent(new Event('input'));
+}
+
+function dirBtns() { $('#img-dir-go').hidden = !!dirJob; $('#img-dir-stop').hidden = !dirJob; }
+
+function dirFinish(patch) {
+  const msgs = dirMsgs(), last = msgs[msgs.length - 1];
+  if (last?.pending) { Object.assign(last, patch); delete last.pending; }
+  dirSave(msgs); save({ dirJob: null });
+  dirJob = null; dirES?.close(); dirES = null;
+  dirBtns(); dirRender();
+}
+
+function dirFollow(id) {
+  dirJob = id; dirBtns();
+  let text = '';
+  const es = dirES = new EventSource(`/api/jobs/${id}/events`);
+  es.onmessage = e => {
+    const ev = JSON.parse(e.data);
+    if (ev.type === 'delta') {
+      text += ev.text;
+      const msgs = dirMsgs(), last = msgs[msgs.length - 1];
+      if (last?.pending) { last.text = text; dirSave(msgs); dirRender(); }
+    } else if (ev.type === 'result') {
+      if (ev.script) setScript(ev.script);
+      // 导演定了片长（或镜头排到了片长外面）：片长设置跟着改，免得生成时镜头被压缩
+      if (ev.secs) { modelSet('video', { secs: ev.secs }); loraBtns(); toast(`片长改成 ${ev.secs} 秒`, 3500); }
+      dirFinish({ text: (ev.note || '') + (ev.secs ? `\n\n（片长已改成 ${ev.secs} 秒）` : '') + (ev.stopped ? '（已停止）' : ''),...(ev.script ? { script: ev.script } : {}), ...(ev.name ? { name: ev.name } : {}) });
+      $('#img-dir-text').focus();
+    } else if (ev.type === 'error') dirFinish({ text: '出错：' + ev.message, err: true });
+    else if (ev.type === 'done' && dirJob === id) dirFinish({ text: noteOf(text) || '（没有回复）' });
+  };
+  es.onerror = () => { if (es.readyState === EventSource.CLOSED && dirJob === id) dirFinish({ text: noteOf(text) + '（连接断了）', err: !text }); };
+}
+
+async function dirSend() {
+  const ta = $('#img-dir-text'), text = ta.value.trim();
+  if (!text || dirJob) return;
+  const msgs = dirMsgs();
+  msgs.push({ role: 'user', text });
+  const hist = msgs.map(m => ({ role: m.role, text: m.text, updated: !!m.script }));
+  msgs.push({ role: 'assistant', text: '', pending: true, name: ($('#img-vwriter').selectedOptions[0]?.textContent || '').replace(/（常驻）$/, '') });
+  ta.value = '';
+  dirSave(msgs); dirRender();
+  dirJob = 'pending'; dirBtns();
+  try {
+    const r = await api('/api/img/director', { method: 'POST', body: { messages: hist, script: $('#img-vid-text').value, secs: params('video').secs,
+      size: $('#img-vsize').value, roles: vrefs.map(x => x.role), model: $('#img-vwriter').value } });
+    if (r.agent_busy) toast('Agent 正在运行：导演用了别的模型，Agent 下一步会重新加载', 4500);
+    save({ dirJob: r.job });
+    dirFollow(r.job);
+  } catch (e) { dirJob = null; dirFinish({ text: e.message, err: true }); }
+}
+
+function initDirector() {
+  $('#img-vdirect').onclick = () => { save({ dirOpen: load().dirOpen !== true }); dirShow(); if (load().dirOpen) $('#img-dir-text').focus(); };
+  $('#img-dir-close').onclick = () => { save({ dirOpen: false }); dirShow(); };
+  $('#img-dir-go').onclick = dirSend;
+  $('#img-dir-stop').onclick = () => { if (dirJob && dirJob !== 'pending') api(`/api/jobs/${dirJob}/stop`, { method: 'POST' }).catch(() => {}); };
+  $('#img-dir-new').onclick = () => {
+    if (dirJob && dirJob !== 'pending') api(`/api/jobs/${dirJob}/stop`, { method: 'POST' }).catch(() => {});
+    dirES?.close(); dirES = null; dirJob = null; dirBtns();
+    save({ dirMsgs: [], dirJob: null }); dirRender(); $('#img-dir-text').focus();
+  };
+  $('#img-dir-text').addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); dirSend(); }
+  });
+  $('#img-dir-list').addEventListener('click', e => {
+    const b = e.target.closest('[data-dir-use]');
+    if (b) { setScript(dirMsgs()[+b.dataset.dirUse].script); dirRender(); }
+  });
+  $('#img-vwriter').addEventListener('change', dirRender);
+  // 刷新前导演还在写：接着跟（事件从头重放）；服务重启过任务没了就标成断开
+  const last = dirMsgs().slice(-1)[0];
+  if (load().dirJob && last?.pending) { last.text = ''; dirSave(dirMsgs().slice(0, -1).concat(last)); dirFollow(load().dirJob); }
+  else if (last?.pending) dirFinish({ text: '（上次没写完）', err: true });
+  dirBtns(); dirShow();
 }
 
 // ---------------------------------------------------------------- 画风预设
@@ -438,7 +818,7 @@ export async function initImage() {
   $('#img-prompt').value = s.prompt || '';
   setOpt($('#img-size'), s.size); setOpt($('#img-count'), s.count);
   $('#img-vid-text').value = s.vprompt || '';
-  setOpt($('#img-vsize'), s.vsize); setOpt($('#img-vsecs'), s.vsecs);
+  setOpt($('#img-vsize'), s.vsize);
   initCustom();
   switchTab(s.tab || 't2i');
   setSrc('edit', null); setSrc('up', null); setSrc('vid', null);
@@ -448,8 +828,8 @@ export async function initImage() {
   $('#img-tabs').onclick = e => { const b = e.target.closest('b'); if (b) switchTab(b.dataset.tab); };
   $('#img-mode').onclick = e => { const b = e.target.closest('b'); if (b) switchTab(b.dataset.mode === 'video' ? 'video' : (load().imgTab || 't2i')); };
   $('#img-vid-text').addEventListener('input', () => save({ vprompt: $('#img-vid-text').value }));
-  $('#img-vid-text').addEventListener('keydown', e => { if (e.key === 'Enter' && e.ctrlKey) { e.preventDefault(); start(vidBody()); } });
-  $('#img-vid-go').onclick = () => start(vidBody());
+  $('#img-vid-text').addEventListener('keydown', e => { if (e.key === 'Enter' && e.ctrlKey) { e.preventDefault(); vidGo(); } });
+  $('#img-vid-go').onclick = vidGo;
   for (const id of ['#img-vmodel']) $(id).onchange = () => save({ [id.slice(5)]: $(id).value });
   $('#img-prompt').addEventListener('input', () => save({ prompt: $('#img-prompt').value }));
   $('#img-prompt').addEventListener('keydown', e => { if (e.key === 'Enter' && e.ctrlKey) { e.preventDefault(); start(genBody()); } });
@@ -460,6 +840,25 @@ export async function initImage() {
     const p = info.presets.find(x => x.id === $('#img-preset').value);
     if (p?.model && info.models.some(m => m.id === p.model && m.ok)) { $('#img-model').value = p.model; save({ model: p.model }); modelHint(); }
     save({ preset: $('#img-preset').value }); note();
+  };
+  $('#img-enhance').onclick = () => { save({ enhance: load().enhance === false }); modelHint(); };
+  // 视频：扩写开关；“加镜头”在描述末尾加一行 [镜头N]（已经有一段没标镜头的文字时，先把它标成 [镜头1]）
+  const venh = () => $('#img-venhance').classList.toggle('on', load().venhance !== false);
+  venh();
+  $('#img-venhance').onclick = () => { save({ venhance: load().venhance === false }); venh(); };
+  $('#img-vwriter').onchange = () => save({ vwriter: $('#img-vwriter').value });
+  initDirector();
+  $('#img-vshot').onclick = () => {
+    const ta = $('#img-vid-text'), MARK = /^\s*[[【]\s*(?:镜头|shot)\s*\d+/gim;
+    let v = ta.value.replace(/\s+$/, '');
+    let n = (v.match(MARK) || []).length;
+    // 已经用了 [shot1] 写法、描述是纯英文、或者英文界面（空着时）：插英文标记
+    const en = /^\s*\[\s*shot/im.test(v) || (!/^\s*[[【]\s*镜头/m.test(v) && (v ? !/[぀-ヿ一-鿿]/.test(v) : window.I18N?.lang === 'en'));
+    const mark = i => en ? `[shot${i}]` : `[镜头${i}]`;
+    if (!n && v) { v = mark(1) + ' ' + v; n = 1; }
+    ta.value = (v ? v + '\n' : '') + mark(n + 1) + ' ';
+    ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length);
+    ta.dispatchEvent(new Event('input'));
   };
   $('#img-totags').onclick = async () => {
     const text = $('#img-prompt').value.trim();
@@ -484,7 +883,11 @@ export async function initImage() {
   $('#img-body').addEventListener('click', e => {
     const z = e.target.closest('img[data-zoom-src]'); if (z) { emit('zoom', z.src); return; }
     const u = e.target.closest('[data-use-view]'); if (u && viewFile) { setSrc(u.dataset.useView, { path: viewFile, url: raw(viewFile) }); return; }
-    if (e.target.closest('[data-clear-vid]')) { setSrc('vid', null); return; }
+    const vr = e.target.closest('.vr[data-i]'), vi = vr ? +vr.dataset.i : -1;
+    if (e.target.closest('[data-vref-pick]')) { vfile.value = ''; vfile.click(); return; }
+    if (e.target.closest('[data-vref-del]')) { vrefDel(vi); return; }
+    if (e.target.closest('[data-vref-role]')) { vrefRole(e.target.closest('[data-vref-role]'), vi); return; }
+    if (e.target.closest('[data-vref-tag]')) { vrefTag(vi); return; }
     const vt = e.target.closest('.vthumb'); if (vt) { emit('open-file', { path: vt.dataset.vpath }); return; }
     const b = e.target.closest('.acts button'); if (!b) return;
     const p = b.parentElement.dataset.path, r = findRec(p) || { path: p };
@@ -497,20 +900,24 @@ export async function initImage() {
       $('#img-vid-text').value = r.prompt || ''; $('#img-vseed').value = r.seed ?? '';
       const vm = r.model === 'h3turbo' ? 'h3' : r.model;          // 11-22 的“H3 加速”= H3 + 加速 LoRA
       if (vm && info.video_models.some(m => m.id === vm && m.ok)) $('#img-vmodel').value = vm;
-      lsel.video = r.model === 'h3turbo' ? (info.loras || []).filter(x => x.arch === 'h3' && x.steps).map(x => ({ name: x.name, strength: 1 })) : (r.loras || []).map(x => ({ ...x }));
-      save({ vmodel: $('#img-vmodel').value, vsteps: r.steps ?? '' }); saveLoras(); loraBox();
-      setOpt($('#img-vsize'), r.sizekey); setOpt($('#img-vsecs'), r.length);
-      save({ vprompt: r.prompt || '', vsize: $('#img-vsize').value, vsecs: $('#img-vsecs').value }); toast(r.first_frame ? '已填好，首帧图需重新放' : '已填好');
+      lsel.video = r.model === 'h3turbo' ? (info.loras || []).filter(x => x.arch === 'h3' && x.steps).map(x => newItem(x.name))
+        : (r.loras || []).map(x => ({ ...newItem(x.name), strength: x.strength ?? 1 }));
+      save({ vmodel: $('#img-vmodel').value }); saveLoras();
+      fillFrom('video', r);           // 记录里有的时长、步数、shift 填回去（旧记录没有的按默认）
+      loraBox();
+      setOpt($('#img-vsize'), r.sizekey);
+      save({ vprompt: r.prompt || '', vsize: $('#img-vsize').value }); toast(r.refs?.length || r.first_frame ? '已填好，图要重新放' : '已填好');
     }
     if (b.dataset.act === 'again') {
       $('#img-prompt').value = r.prompt || ''; $('#img-seed').value = r.seed ?? '';
       if (r.model) { $('#img-model').value = r.model; modelHint(); }
-      lsel.image = (r.loras || []).map(x => ({ ...x })); save({ steps: r.steps ?? '', cfg: r.cfg ?? '' }); saveLoras();
+      lsel.image = (r.loras || []).map(x => ({ ...newItem(x.name), strength: x.strength ?? 1 })); saveLoras(); fillFrom('image', r);
       if (r.sizekey) { setOpt($('#img-size'), r.sizekey); save({ size: $('#img-size').value }); }
       switchTab('t2i'); loraBox(); toast('已填好');
     }
     if (b.dataset.act === 'copy') navigator.clipboard.writeText(r.positive || r.prompt || '').then(() => toast('已复制'), () => toast('复制失败'));
   });
+  vfile.onchange = () => { for (const f of vfile.files) fromBlob('vid', f); };
   for (const which of ['edit', 'up', 'vid']) {
     const box = document.querySelector(`.img-src[data-src="${which}"]`);
     box.addEventListener('dragover', e => { e.preventDefault(); box.classList.add('over'); });
@@ -519,7 +926,8 @@ export async function initImage() {
       e.preventDefault(); box.classList.remove('over');
       const p = e.dataTransfer.getData(DRAG);          // 从图库或文件管理器拖来的图
       if (p) { if (IMG.test(p)) setSrc(which, { path: p, url: raw(p) }); else toast('这不是图片'); return; }
-      fromBlob(which, [...e.dataTransfer.files][0]);
+      const fs = [...e.dataTransfer.files];
+      for (const f of which === 'vid' ? fs : fs.slice(0, 1)) fromBlob(which, f);       // 视频可以一次拖多张
     });
   }
   // 视频缩略图：鼠标移上去静音预览
@@ -548,7 +956,8 @@ export async function initImage() {
   on('files-moved', ({ src: from, dst }) => {
     const k = from.toLowerCase(), fix = p => p && (p.toLowerCase() === k || p.toLowerCase().startsWith(k + '\\')) ? dst + p.slice(from.length) : p;
     live.forEach(r => { r.path = fix(r.path); });
-    for (const w of ['edit', 'up', 'vid']) if (src[w]?.path && fix(src[w].path) !== src[w].path) { const p = fix(src[w].path); setSrc(w, { path: p, url: raw(p) }); }
+    for (const w of ['edit', 'up']) if (src[w]?.path && fix(src[w].path) !== src[w].path) { const p = fix(src[w].path); setSrc(w, { path: p, url: raw(p) }); }
+    if (vrefs.some(x => x.path && fix(x.path) !== x.path)) { vrefs.forEach(x => { if (x.path) { x.path = fix(x.path); x.url = raw(x.path); } }); renderVrefs(); }
     for (const [key, b] of [['folder', '图片'], ['vfolder', '视频']]) {
       const f = load()[key];
       if (f) { const full = settings.config.sandbox + '\\' + b + '\\' + f, nf = fix(full); if (nf !== full) save({ [key]: nf.replace(new RegExp('^.*?\\\\' + b + '\\\\'), '') }); }

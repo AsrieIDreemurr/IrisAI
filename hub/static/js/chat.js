@@ -259,7 +259,7 @@ function renderHistory(msgs, state, running = false) {
       if (!turn) { turn = new Turn(box); turn.model(nameOf(conv.model)); }
       turn.reminder(String(m.content).replace(/<\/?系统提醒>/g, '')); continue;
     }
-    if (m.role === 'user') { if (turn) turn.sum(); userBubble(m.content); turn = null; continue; }
+    if (m.role === 'user') { if (turn) turn.sum(); userBubble(m.content, m.meta?.images || []); turn = null; continue; }
     if (m.meta?.interrupted) {
       if (!turn) { turn = new Turn(box); turn.model(nameOf(conv.model)); }
       turn.reminder(m.content.replace(/[（）]/g, '')); continue;
@@ -289,8 +289,69 @@ function renderHistory(msgs, state, running = false) {
   box.scrollTop = box.scrollHeight;
 }
 
-function userBubble(text) {
-  const d = document.createElement('div'); d.className = 'u'; d.textContent = text; chat().appendChild(d);
+// 用户消息。附了图的：正文末尾那行“（附图：…）”是给模型看的路径，界面上换成缩略图
+function userBubble(text, images = []) {
+  const d = document.createElement('div'); d.className = 'u';
+  if (images.length) {
+    text = String(text).replace(/\n*（附图：[^）]*）$/, '');
+    d.insertAdjacentHTML('beforeend', `<div class="u-imgs">${images.map(p =>
+      `<img src="/api/files/raw?path=${encodeURIComponent(p)}" data-zoom="1" alt="" loading="lazy" decoding="async">`).join('')}</div>`);
+  }
+  d.append(text);
+  chat().appendChild(d);
+}
+
+// ---------------------------------------------------------------- 附图：粘贴、拖进输入框、点按钮选。选好就先传到 沙箱\对话附图，发送时只带路径
+const MAX_ATT = 4;
+let atts = [];          // {path, url, up}：up = 还在上传
+const visionOk = () => settings.config.chat_models.find(m => m.id === $('#model').value)?.vision !== false;
+function renderAtt() {
+  const box = $('#att');
+  box.hidden = !atts.length;
+  box.innerHTML = atts.map((a, i) => `<span class="att-th${a.up ? ' up' : ''}"><img src="${a.url}" alt="">` +
+    (a.up ? '<span class="spin"></span>' : `<button type="button" class="att-x" data-i="${i}" title="去掉这张">×</button>`) + '</span>').join('') +
+    (atts.length && !visionOk() ? '<span class="att-note">当前模型不能看图，只能识别图里的文字</span>' : '');
+}
+async function addImages(files) {
+  files = files.filter(f => f.type.startsWith('image/'));
+  if (!files.length) { toast('只能附图片'); return; }
+  for (const f of files) {
+    if (atts.length >= MAX_ATT) { toast(`一条消息最多附 ${MAX_ATT} 张图`); break; }
+    const a = { url: URL.createObjectURL(f), up: true };
+    atts.push(a); renderAtt();
+    try {
+      const r = await api('/api/convs/attach?name=' + encodeURIComponent(f.name || '图片'), { method: 'POST', body: f });
+      a.path = r.path; a.up = false;
+    } catch (e) {
+      toast(e.message, 4000); URL.revokeObjectURL(a.url); atts = atts.filter(x => x !== a);
+    }
+    renderAtt();
+  }
+}
+function initAttach() {
+  const input = $('#input'), box = input.closest('.box'), file = $('#att-file');
+  $('#btn-att').onclick = () => file.click();
+  file.onchange = () => { addImages([...file.files]); file.value = ''; };
+  $('#att').addEventListener('click', e => {
+    const x = e.target.closest('.att-x');
+    if (x) { const [a] = atts.splice(+x.dataset.i, 1); URL.revokeObjectURL(a.url); renderAtt(); return; }
+    const img = e.target.closest('img'); if (img) emit('zoom', img.src);
+  });
+  // 输入框里贴图片：附上（贴文字照常）。不往上冒泡，免得右边开着的识字页也收到这张图
+  input.addEventListener('paste', e => {
+    const fs = [...(e.clipboardData?.items || [])].filter(i => i.kind === 'file' && i.type.startsWith('image/')).map(i => i.getAsFile());
+    if (!fs.length) return;
+    e.preventDefault(); e.stopPropagation(); addImages(fs);
+  });
+  const hasFiles = e => [...(e.dataTransfer?.types || [])].includes('Files');
+  box.addEventListener('dragover', e => { if (!hasFiles(e)) return; e.preventDefault(); box.classList.add('over'); });
+  box.addEventListener('dragleave', e => { if (!box.contains(e.relatedTarget)) box.classList.remove('over'); });
+  box.addEventListener('drop', e => {
+    box.classList.remove('over');
+    if (!hasFiles(e)) return;
+    e.preventDefault(); addImages([...e.dataTransfer.files]);
+  });
+  $('#model').addEventListener('change', renderAtt);
 }
 
 // 上下文用量：最近一步发给模型的 token（缓存里直接用的 + 新读的）占这次运行能用的总量（llm_done 的 ctx）
@@ -312,7 +373,7 @@ function ctxMeter(m) {
 
 function empty() {
   ctxMeter(null);
-  chat().innerHTML = `<div class="empty"><span class="flower"></span><div>直接说要做什么。沙箱里的文件可以随意读写；沙箱外的操作会先问你。</div></div>`;
+  chat().innerHTML = `<div class="empty" title="沙箱里的文件可以随意读写；沙箱外的操作会先问你"><span class="flower"></span><div>直接说要做什么</div></div>`;
 }
 
 const nameOf = id => settings.config.chat_models.find(m => m.id === id)?.name || id;
@@ -462,6 +523,9 @@ async function send() {
   const input = $('#input');
   const draft = input.value;
   let text = draft.trim();
+  if (atts.some(a => a.up)) { toast('图片还在上传，稍等一下'); return; }
+  const sentAtt = atts;
+  if (!text && sentAtt.length) text = window.I18N?.lang === 'en' ? 'Please look at the attached image.' : '请看附图。';
   if (!text || runId || sending) return;
   sending = true;
   let turn = null, cid = null, release = null;
@@ -475,20 +539,24 @@ async function send() {
     const f = activeFile();
     if (refFile && f) text = `（右边打开的文件：${f}）\n` + text;
     input.value = ''; grow();
+    atts = []; renderAtt();
     if (chat().querySelector('.empty')) chat().innerHTML = '';
-    userBubble(text);
+    userBubble(text, sentAtt.map(a => a.path));
     turn = new Turn(chat());
     turn.model(nameOf($('#model').value)); turn.status('<span class="spin"></span>发送中');
     $('#conv-model').textContent = nameOf($('#model').value);
     chat().scrollTop = chat().scrollHeight;
     const r = await api(`/api/convs/${cid}/send`, { method: 'POST',
-      body: { text, model: $('#model').value, web: settings.data.web, think: settings.data.think, level: $('#level').value } });
+      body: { text, model: $('#model').value, web: settings.data.web, think: settings.data.think, think_mode: $('#think-mode').value, level: $('#level').value,
+              images: sentAtt.map(a => a.path) } });
+    sentAtt.forEach(a => URL.revokeObjectURL(a.url));
     if (conv?.id === cid) attach(r.run, turn);       // 发出去以后用户换了对话：不把这次运行接到别的对话的界面上
     loadConvs();
   } catch (e) {
     if (turn && conv?.id === cid) { turn.status(''); turn.flow().innerHTML = `<div class="err-line">${esc(e.message)}（打的字已放回输入框）</div>`; }
     else toast(e.message, 4000);
     if (!input.value.trim()) { input.value = draft; grow(); }
+    if (sentAtt.length && !atts.length) { atts = sentAtt; renderAtt(); }        // 图也放回去
   } finally {
     sending = false;
     if (release) { release(); sendWait = null; sendCid = null; }
@@ -515,13 +583,25 @@ async function saveSelfEdit(patch) {
   chips(); emit('selfedit-settings'); emit('selfedit-sync');
 }
 
+const fmtCtx = n => !n ? '' : n >= 1048576 ? Math.round(n / 1048576) + 'M' : n >= 1024 ? Math.round(n / 1024) + 'K' : String(n);
+
 export async function initChat() {
-  $('#model').innerHTML = settings.config.chat_models.map(m => `<option value="${m.id}" data-desc="${esc(m.note || '')}">${esc(m.name)}</option>`).join('');
+  $('#model').innerHTML = settings.config.chat_models.map(m => {
+    const c = m.ctx || m.agent_ctx, tag = fmtCtx(c);
+    const ctxTip = m.ctx ? `上下文 ${fmtCtx(m.ctx)}` + (m.agent_ctx && m.agent_ctx !== m.ctx ? `（Agent 用 ${fmtCtx(m.agent_ctx)}）` : '')
+      : m.agent_ctx ? `Agent 上下文 ${fmtCtx(m.agent_ctx)}` : '';
+    const desc = [ctxTip, m.note || ''].filter(Boolean).join(' · ');
+    return `<option value="${m.id}" data-desc="${esc(desc)}">${esc(m.name)}${tag ? ' · ' + tag : ''}</option>`;
+  }).join('');
   $('#model').value = settings.data.default_model;
   $('#model').onchange = () => saveSettings({ default_model: $('#model').value });
   $('#level').value = settings.data.level || 'standard';
   $('#level').onchange = () => { saveSettings({ level: $('#level').value }); dock.level($('#level').value); };
+  // 思考档位（2026-11-23）：存进设置，所有设备一样；没设过的按旧的 think 开关
+  $('#think-mode').value = settings.data.think_mode || (settings.data.think === false ? 'off' : 'auto');
+  $('#think-mode').onchange = () => saveSettings({ think_mode: $('#think-mode').value });
   $('#input').addEventListener('input', grow);
+  initAttach();
   chips();
   $('#chip-se').onclick = () => {
     const cur = settings.data.self_edit_enabled === true;

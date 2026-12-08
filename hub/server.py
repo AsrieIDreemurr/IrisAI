@@ -21,10 +21,10 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from app import agent, image, jobs, kb, llm, ocr, petparts, selfedit, store, tools, translate  # noqa: E402
+from app import agent, extapi, image, jobs, kb, llm, ocr, petparts, selfedit, store, tools, translate  # noqa: E402
 from app.config import API_KEY, CFG, KEY_PATH, MODELS, M, ROLES, SANDBOX, STATIC_DIR, THEMES_DIR, load_settings, save_settings  # noqa: E402
 from app.paths import display, readable, resolve, roots, writable, zone
-from app import activity, fileops, modelcfg, modeldl, storage, themes  # noqa: E402
+from app import activity, fileops, llmlog, modelcfg, modeldl, storage, themes  # noqa: E402
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 TEST_MODE = bool(os.environ.get("HUB_PORT"))   # 测试实例和正式服务共用数据，下面两件事只有正式服务做
@@ -36,7 +36,7 @@ PORT = int(os.environ.get("HUB_PORT") or CFG["port"])
 TOKEN = hmac.new(LOGIN_PW.encode(), b"hub-login-v1", hashlib.sha256).hexdigest()
 # 测试实例也认正式服务的登录：浏览器的登录凭据不分端口，在同一个浏览器里登录过正式服务，打开测试实例不用再登录
 MAIN_TOKEN = hmac.new(API_KEY.encode(), b"hub-login-v1", hashlib.sha256).hexdigest()
-OPEN_PATHS = ("/login", "/api/login", "/s/")
+OPEN_PATHS = ("/login", "/api/login", "/s/", "/v1/")      # /v1/ 是外部调用 API，用自己的密钥（app/extapi.py）
 
 
 def authed(req: Request):
@@ -186,9 +186,484 @@ async def models_table():
     except Exception:
         running = None
     out = await asyncio.to_thread(modelcfg.public, MODELS)
+    user = modelcfg.read_user(CONFIG_DIR)       # 自己添加的模型的“对话可选”按文件里的当前值显示（改了还没重启也对得上）
     for m in out:
         m["state"] = None if running is None else running.get(m["id"])
+        if m.get("user") and m["id"] in user:
+            m["menu"] = bool(user[m["id"]].get("menu"))
     return {"models": out, "ok": running is not None}
+
+
+# ---------------------------------------------------------------- 自己添加的模型（2026-11-22）
+# 用户下载的 GGUF 放进模型文件夹（或者本机任意位置），在设置页添加：写进 config/models.user.yaml，
+# 重新生成调度配置（调度器开着 -watch-config，自己重新加载），再等没有任务在跑时重启网页服务，让对话页的模型列表更新。
+AI_ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if AI_ROOT_DIR[1:2] == ":":          # 盘符统一大写：和开机脚本生成的调度配置一字不差，免得两边轮流改写、调度器多重载一次
+    AI_ROOT_DIR = AI_ROOT_DIR[0].upper() + AI_ROOT_DIR[1:]
+CONFIG_DIR = os.path.join(AI_ROOT_DIR, "config")
+
+
+def _fresh_manifest():
+    try:
+        return modelcfg.load(AI_ROOT_DIR, CONFIG_DIR)
+    except modelcfg.ManifestError as e:
+        raise HTTPException(409, str(e))
+
+
+@app.get("/api/models/local")
+async def models_local(req: Request):
+    """模型文件夹里还没登记的 GGUF（读文件头：名字、架构、训练上下文、同文件夹的 mmproj）。"""
+    man = _fresh_manifest()
+    found = await asyncio.to_thread(modelcfg.scan, man)
+    try:
+        ckpt = image.ckpt_dir() if man["paths"].get("comfy") else None
+    except Exception:
+        ckpt = None
+    return {"found": found, "errors": man.get("user_errors", []), "dir": display(os.path.normpath(man["paths"]["models"])), "ckpt_dir": ckpt,
+            "local": is_local(req), "pending": _models_pending()}
+
+
+def _models_pending():
+    """清单改了、网页服务还没重启：正在用的和文件里的模型 id 不一样。"""
+    try:
+        return set(_fresh_manifest()["models"]) != set(M)
+    except HTTPException:
+        return False
+
+
+@app.post("/api/models/inspect")
+async def models_inspect(req: Request):
+    """看本机任意位置的一个 GGUF 文件（只限本机：路径是这台电脑上的）。"""
+    if not is_local(req):
+        raise HTTPException(403, "只能在这台电脑上选模型文件夹外的文件")
+    p = os.path.normpath(str((await req.json()).get("path") or "").strip().strip('"'))
+    if not p.lower().endswith(".gguf") or not os.path.isfile(p):
+        raise HTTPException(400, "找不到这个文件（要 .gguf 文件的完整路径）")
+    info = await asyncio.to_thread(modelcfg.describe, p)
+    if not info:
+        raise HTTPException(400, "这个文件不是 GGUF 格式，或者读不了")
+    d = os.path.dirname(p)
+    mm = next((os.path.join(d, f) for f in sorted(os.listdir(d)) if f.lower().endswith(".gguf") and "mmproj" in f.lower()), None)
+    return {"file": p, "mmproj": mm, **info}
+
+
+def _apply_models(user_models):
+    """写 models.user.yaml，检查合起来的清单能生成调度配置，写调度配置，安排重启。出错时恢复原文件。"""
+    old = modelcfg.read_user(CONFIG_DIR)
+    modelcfg.write_user(CONFIG_DIR, user_models)
+    try:
+        man = modelcfg.load(AI_ROOT_DIR, CONFIG_DIR)
+        if man["user_errors"]:
+            raise modelcfg.ManifestError("；".join(man["user_errors"]))
+        modelcfg.swap_yaml(man)
+    except modelcfg.ManifestError as e:
+        modelcfg.write_user(CONFIG_DIR, old)
+        raise HTTPException(400, str(e))
+    r = subprocess.run([sys.executable, os.path.join(AI_ROOT_DIR, "scripts", "gen_models.py")], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=60, creationflags=0x08000000)
+    if r.returncode:
+        raise HTTPException(500, "生成调度配置失败：" + (r.stdout + r.stderr).strip()[-300:])
+    if TEST_MODE:                                  # 测试实例不去重启正式服务
+        return False
+    selfedit.schedule_restart()
+    return True
+
+
+@app.post("/api/models/user")
+async def models_user_add(req: Request):
+    """添加一个对话模型：{file, mmproj?, name?, ctx?, device?, menu?, args?}。file 是模型文件夹里的相对路径，或者（只限本机）完整路径。"""
+    b = await req.json()
+    man = _fresh_manifest()
+    root = man["paths"]["models"]
+    f = str(b.get("file") or "").strip().strip('"').replace("\\", "/")
+    full = os.path.normpath(f if os.path.isabs(f) else os.path.join(root, f))
+    if os.path.isabs(f) and not is_local(req):
+        raise HTTPException(403, "只能在这台电脑上添加模型文件夹外的文件")
+    if not os.path.isabs(f) and not os.path.normcase(full).startswith(os.path.normcase(os.path.normpath(root)) + os.sep):
+        raise HTTPException(400, "文件不在模型文件夹里")
+    if not full.lower().endswith(".gguf") or not os.path.isfile(full):
+        raise HTTPException(400, "找不到这个模型文件")
+    info = await asyncio.to_thread(modelcfg.describe, full)
+    if not info:
+        raise HTTPException(400, "这个文件不是 GGUF 格式，或者读不了")
+    if info["kind"] != "llm":
+        raise HTTPException(400, {"mmproj": "这是看图用的投影文件（mmproj），要和对话模型一起添加",
+                                  "embed": "这是向量模型，换知识库的向量模型要改 config/models.yaml",
+                                  "rerank": "这是重排模型，换知识库的重排模型要改 config/models.yaml"}[info["kind"]])
+    for m in man["models"].values():
+        if m["kind"] == "llama" and os.path.normcase(os.path.normpath(m["llama"]["model_path"])) == os.path.normcase(full):
+            raise HTTPException(409, f"这个文件已经登记过了：{m['name']}")
+    mm = str(b.get("mmproj") or "").strip().strip('"').replace("\\", "/")
+    if mm:
+        mfull = os.path.normpath(mm if os.path.isabs(mm) else os.path.join(root, mm))
+        if (os.path.isabs(mm) and not is_local(req)) or not os.path.isfile(mfull) or (modelcfg.describe(mfull) or {}).get("kind") != "mmproj":
+            raise HTTPException(400, "看图文件（mmproj）不对")
+    top = int(info["ctx_train"] or 262144)
+    try:
+        ctx = int(b.get("ctx") or min(top, 32768))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "上下文要填数字")
+    ctx = max(2048, min(ctx, top)) // 256 * 256
+    device = "cpu" if b.get("device") == "cpu" else "gpu"
+    args = " ".join(str(b.get("args") or "").split())
+    if not modelcfg.SAFE_ARGS.fullmatch(args):
+        raise HTTPException(400, "额外参数里有不允许的字符（引号、管道、重定向这类）")
+    name = " ".join(str(b.get("name") or info["name"]).split())[:40] or "新模型"
+    user = modelcfg.read_user(CONFIG_DIR)
+    base = re.sub(r"[^\w.\-]+", "-", os.path.splitext(os.path.basename(full))[0]).strip("-").lower()[:60] or "model"
+    mid, n = base, 2
+    while mid in man["models"] or mid in user:
+        mid, n = f"{base}-{n}", n + 1
+    ll = {"model": f if os.path.isabs(f) else os.path.relpath(full, root).replace("\\", "/"), "ctx": ctx}
+    if mm:
+        ll["mmproj"] = mm
+    if args:
+        ll["args"] = args
+    gb = info["size"] / 1e9 + (os.path.getsize(mfull) / 1e9 if mm else 0)
+    entry = {"name": name, "title": f"{name}（自己添加）"}
+    if b.get("menu", True):
+        entry["menu"] = True
+    entry.update({"device": device, "vision": bool(mm), "agent_ctx": ctx - 8192 if ctx >= 24576 else ctx,
+                  "size": f"{gb:.1f} GB" + ("，内存" if device == "cpu" else ""), "llama": ll})
+    user[mid] = entry
+    restart = await asyncio.to_thread(_apply_models, user)
+    return {"id": mid, "restart": restart}
+
+
+@app.patch("/api/models/user/{mid}")
+async def models_user_edit(mid: str, req: Request):
+    """改网页里添加的模型：现在只有 {menu: true/false}（出不出现在对话页的模型列表里）。改完同样等空闲自动重启。"""
+    b = await req.json()
+    user = modelcfg.read_user(CONFIG_DIR)
+    if mid not in user:
+        raise HTTPException(404, "没有这个自己添加的模型")
+    if "menu" in b:
+        if b["menu"]:
+            user[mid]["menu"] = True
+        else:
+            user[mid].pop("menu", None)
+    restart = await asyncio.to_thread(_apply_models, user)
+    return {"ok": True, "restart": restart}
+
+
+@app.post("/api/restart")
+async def restart_now():
+    """手动重启网页服务（设置 → 模型的“重启服务”按钮）：后台脚本等到没有对话、任务在跑再重启，最多等 10 分钟。"""
+    if TEST_MODE:
+        raise HTTPException(409, "测试实例不能从网页重启")
+    selfedit.schedule_restart()
+    return {"ok": True, "busy": _agent_busy()}
+
+
+# ---------------------------------------------------------------- 外部调用 API（2026-11-23，代码在 app/extapi.py）
+# /v1/ 不走网页登录，用各自的密钥（Authorization: Bearer）；错误按 OpenAI 的格式 {"error": {"message", "type"}} 返回
+def _oai_err(status, msg, kind="invalid_request_error"):
+    return JSONResponse({"error": {"message": msg, "type": kind}}, status_code=status)
+
+
+class _ExtDenied(Exception):
+    def __init__(self, resp):
+        self.resp = resp
+
+
+def _ext_auth(req: Request, need=None):
+    """认外部调用的密钥。不通过时抛 _ExtDenied（带好 OpenAI 格式的错误响应）：总开关关着 503，其他 401 / 403。"""
+    try:
+        return extapi.check(req.headers.get("authorization"), is_local(req), need)
+    except extapi.Paused as e:
+        raise _ExtDenied(_oai_err(503, str(e), "service_unavailable"))
+    except PermissionError as e:
+        raise _ExtDenied(_oai_err(403 if "没开" in str(e) else 401, str(e), "authentication_error"))
+
+
+def _ext_guard(fn):
+    """把 _ExtDenied 换成它的响应（各个 /v1 接口共用）。"""
+    import functools
+
+    @functools.wraps(fn)
+    async def wrapped(*a, **kw):
+        try:
+            return await fn(*a, **kw)
+        except _ExtDenied as e:
+            return e.resp
+    return wrapped
+
+
+def _base_url(req: Request):
+    return f"{req.url.scheme}://{req.headers.get('host') or f'127.0.0.1:{PORT}'}"
+
+
+@app.get("/v1/models")
+@_ext_guard
+async def v1_models(req: Request):
+    """对话模型；?type=image / video / all 列出图片、视频模型（酒馆这类只要对话模型，默认不混进去）。"""
+    c = _ext_auth(req)
+    t = req.query_params.get("type") or "chat"
+    caps = extapi.caps(c)
+    data = []
+    if t in ("chat", "all") and caps["chat"]:
+        data += [{"id": m["id"], "object": "model", "created": 0, "owned_by": "irisai", "name": m["name"], "type": "chat"}
+                 for m in extapi.models_for(c)]
+    if t in ("image", "video", "all"):
+        ims, vids = await asyncio.to_thread(extapi.media_models)
+        data += [{**m, "object": "model", "created": 0, "owned_by": "irisai"} for m in
+                 (ims if caps["image"] and t in ("image", "all") else []) + (vids if caps["video"] and t in ("video", "all") else [])]
+    return {"object": "list", "data": data}
+
+
+async def _media_call(coro):
+    """图片、视频接口共用的错误转换。"""
+    try:
+        return await coro
+    except LookupError as e:
+        return _oai_err(400, str(e))
+    except (TypeError, ValueError) as e:
+        return _oai_err(400, str(e) or "参数不对")
+    except (RuntimeError, OSError) as e:
+        return _oai_err(502, str(e), "server_error")
+
+
+async def _json_or_form(req: Request):
+    """JSON 或 multipart 表单（OpenAI 改图、视频参考图用表单上传文件）。返回 (字段, 文件字节列表)。"""
+    if (req.headers.get("content-type") or "").startswith("multipart/"):
+        form = await req.form()
+        body, files = {}, []
+        for k, v in form.multi_items():
+            if hasattr(v, "read"):
+                files.append(await v.read())
+            else:
+                body[k] = v
+        return body, files
+    try:
+        body = await req.json()
+    except ValueError:
+        raise _ExtDenied(_oai_err(400, "请求体不是 JSON"))
+    if not isinstance(body, dict):
+        raise _ExtDenied(_oai_err(400, "请求体要是 JSON 对象"))
+    return body, []
+
+
+@app.post("/v1/images/generations")
+@_ext_guard
+async def v1_images(req: Request):
+    c = _ext_auth(req, "image")
+    body, _ = await _json_or_form(req)
+    return await _media_call(extapi.images_generate(c, body, _base_url(req)))
+
+
+@app.post("/v1/images/edits")
+@_ext_guard
+async def v1_image_edit(req: Request):
+    c = _ext_auth(req, "image")
+    body, files = await _json_or_form(req)
+    img = files[0] if files else body.get("image")
+    return await _media_call(extapi.images_edit(c, img, body.get("prompt"), body, _base_url(req)))
+
+
+@app.post("/v1/videos")
+@_ext_guard
+async def v1_video_new(req: Request):
+    c = _ext_auth(req, "video")
+    body, files = await _json_or_form(req)
+    if isinstance(body.get("images"), str):          # 表单里传的 JSON 字符串
+        try:
+            body["images"] = json.loads(body["images"])
+        except ValueError:
+            return _oai_err(400, "images 要是 JSON 数组")
+
+    async def go():
+        return extapi.video_create(c, body, files)
+    return await _media_call(go())
+
+
+@app.get("/v1/videos/{vid}")
+@_ext_guard
+async def v1_video_get(vid: str, req: Request):
+    c = _ext_auth(req, "video")
+    try:
+        extapi.video_for(c, vid)
+    except KeyError:
+        return _oai_err(404, "没有这个视频任务（或者不是这把密钥提交的；服务重启后旧任务查不到）")
+    return extapi.video_obj(vid)
+
+
+@app.get("/v1/videos/{vid}/content")
+@_ext_guard
+async def v1_video_file(vid: str, req: Request):
+    c = _ext_auth(req, "video")
+    try:
+        p = extapi.video_path(c, vid)
+    except KeyError:
+        return _oai_err(404, "没有这个视频任务")
+    if not p:
+        return _oai_err(409, "视频还没生成好（或者生成失败），先查 GET /v1/videos/" + vid)
+    return FileResponse(p, media_type="video/mp4", filename=os.path.basename(p))
+
+
+@app.get("/v1/outputs/{token}")
+async def v1_output(token: str):
+    """response_format=url 给出的图片地址：令牌本身就是凭证，24 小时有效。总开关关着也不给。"""
+    p = extapi.output_path(token)
+    if not p or extapi.paused():
+        return _oai_err(404, "文件不存在或已过期")
+    return FileResponse(p)
+
+
+@app.post("/v1/chat/completions")
+@_ext_guard
+async def v1_chat(req: Request):
+    c = _ext_auth(req, "chat")
+    try:
+        body = await req.json()
+    except ValueError:
+        return _oai_err(400, "请求体不是 JSON")
+    if not isinstance(body, dict) or not isinstance(body.get("messages"), list) or not body["messages"]:
+        return _oai_err(400, "messages 要是非空的数组")
+    try:
+        _model, r, limit, _mode = extapi.build(c, body)
+    except LookupError as e:
+        return _oai_err(404, str(e))
+    except (TypeError, ValueError) as e:
+        return _oai_err(400, f"参数不对：{e}")
+    if body.get("stream"):
+        return StreamingResponse(extapi.stream(c, r, limit), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    try:
+        return await extapi.complete(c, r, limit)
+    except (RuntimeError, OSError) as e:
+        return _oai_err(502, str(e), "server_error")
+
+
+def _lan_ip():
+    import socket
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))          # 不会真的发包，只是让系统选出对外的网卡地址
+            return s.getsockname()[0]
+    except OSError:
+        return None
+
+
+# ---------------------------------------------------------------- 模型调用日志（2026-12-05，app/llmlog.py）
+@app.get("/api/llmlog")
+async def llmlog_list(limit: int = 200, src: str = "", q: str = "", before: int = 0):
+    """最近的模型调用（新的在前）：{items: [{id, t, src, model, status, ms, in, out, prompt_tokens, out_tokens, cache_n, think_chars}], sources, enabled, total}。"""
+    return llmlog.listing(max(1, min(limit, 400)), src or None, q.strip() or None, before or None)
+
+
+@app.get("/api/llmlog/events")
+async def llmlog_events(req: Request):
+    """日志页实时订阅（SSE）：start {item}、delta {id, kind: content|think, text}、done {item}、deleted {ids}、cleared。每 15 秒一条心跳。"""
+    # 注意（2026-12-05 实测）：正式服务上，请求头不是 Accept: text/event-stream 时（curl、httpx 默认 */*），
+    # 数据会被压在程序之外、迟迟收不到；浏览器的 EventSource 带这个头，连上 5 毫秒。自己写脚本测时要带上这个头。
+    q = llmlog.subscribe()
+
+    async def gen():
+        try:
+            yield "data: " + json.dumps({"type": "hello"}) + "\n\n"
+            wait = 0.1              # 第一次心跳早点发，连上就有动静
+            while True:
+                try:
+                    ev = await asyncio.wait_for(q.get(), wait)
+                    wait = 15
+                    yield "data: " + json.dumps(ev, ensure_ascii=False) + "\n\n"
+                except asyncio.TimeoutError:
+                    wait = 15
+                    yield ": ping\n\n"      # 断开由 StreamingResponse 自己结束生成器（不用 req.is_disconnected）
+        finally:
+            llmlog.unsubscribe(q)
+    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.get("/api/llmlog/{rid}")
+async def llmlog_get(rid: int):
+    """一次调用的全部内容：req {messages, tools（名字）, params}、res {content, reasoning, tool_calls, finish}、usage、timings、error。"""
+    r = llmlog.get(rid)
+    if not r:
+        raise HTTPException(404, "这条记录不在了（只保留最近 400 条）")
+    return r
+
+
+@app.delete("/api/llmlog")
+async def llmlog_clear(src: str = "", q: str = ""):
+    """按日志页的筛选删（来源、搜索词）；都不给就全部清空。返回 {deleted}。"""
+    return {"deleted": llmlog.delete_matching(src or None, q.strip() or None)}
+
+
+@app.delete("/api/llmlog/{rid}")
+async def llmlog_delete(rid: int):
+    return {"deleted": llmlog.delete([rid])}
+
+
+@app.get("/api/extapi")
+async def extapi_list():
+    """设置页“外部调用 API”卡片：密钥列表（不含密钥本身）、能选的模型、调用地址。"""
+    ip = None if TEST_MODE or CFG.get("host") in ("127.0.0.1", "localhost") else _lan_ip()
+    ims, vids = await asyncio.to_thread(extapi.media_models)
+    return {"clients": [{**c, "caps": extapi.caps(c)} for c in extapi.listing()], "paused": extapi.paused(),
+            "models": [{"id": m["id"], "name": m["name"], "ctx": m.get("ctx")} for m in CFG["chat_models"]], "image_models": ims, "video_models": vids,
+            "local_url": f"http://127.0.0.1:{PORT}/v1", "lan_url": f"http://{ip}:{PORT}/v1" if ip else None,
+            "default_model": load_settings().get("default_model")}
+
+
+@app.put("/api/extapi/pause")
+async def extapi_pause(req: Request):
+    """总开关：{paused: true} 暂时关掉所有外部调用（各密钥的设置不动），false 恢复。"""
+    extapi.set_paused((await req.json()).get("paused"))
+    return {"paused": extapi.paused()}
+
+
+@app.post("/api/extapi")
+async def extapi_new(req: Request):
+    """新建一把密钥：{name} → {client, key}。key 只在这里给一次。"""
+    b = await req.json()
+    c, key = extapi.create(b.get("name"))
+    return {"client": c, "key": key}
+
+
+@app.put("/api/extapi/{cid}")
+async def extapi_edit(cid: str, req: Request):
+    """改密钥的设置：{name?, enabled?, lan?, models?: [模型 id]（空 = 全部）, defaults?: {model, think_mode, temperature, …}}。"""
+    try:
+        return {"client": extapi.update(cid, await req.json())}
+    except KeyError:
+        raise HTTPException(404, "没有这把密钥")
+
+
+@app.post("/api/extapi/{cid}/rotate")
+async def extapi_rotate(cid: str):
+    """换一把新密钥（旧的马上失效），设置照旧。"""
+    try:
+        c, key = extapi.rotate(cid)
+    except KeyError:
+        raise HTTPException(404, "没有这把密钥")
+    return {"client": c, "key": key}
+
+
+@app.delete("/api/extapi/{cid}")
+async def extapi_del(cid: str):
+    try:
+        extapi.delete(cid)
+    except KeyError:
+        raise HTTPException(404, "没有这把密钥")
+    return {"ok": True}
+
+
+@app.delete("/api/models/user/{mid}")
+async def models_user_remove(mid: str):
+    """移除网页里添加的模型（只改清单，模型文件不动）。"""
+    user = modelcfg.read_user(CONFIG_DIR)
+    if mid not in user:
+        raise HTTPException(404, "没有这个自己添加的模型")
+    if mid in ROLES.values():
+        raise HTTPException(409, "这个模型正用在某个功能上（models.yaml 的 roles），先在那里换掉")
+    user.pop(mid)
+    restart = await asyncio.to_thread(_apply_models, user)
+    s = load_settings()
+    if s.get("default_model") == mid:
+        s["default_model"] = ROLES["chat"]
+        save_settings(s)
+    return {"ok": True, "restart": restart}
 
 
 @app.get("/api/models/downloads")
@@ -241,7 +716,7 @@ async def models_download_stop():
 @app.put("/api/settings")
 async def put_settings(req: Request):
     body = await req.json()
-    for k in ("self_edit_enabled", "self_edit_full"):
+    for k in ("self_edit_enabled", "self_edit_full", "llmlog_enabled"):
         if k in body and not isinstance(body[k], bool):
             raise HTTPException(422, f"{k} 必须是布尔值")
     s = load_settings()
@@ -249,7 +724,7 @@ async def put_settings(req: Request):
     for k in ("pet_faces", "pet_frames"):
         if k in body and not isinstance(body[k], dict):
             raise HTTPException(422, f"{k} 必须是对象")
-    for k in ("look", "pet_faces", "pet_frames", "default_model", "think", "web", "allowed_dirs", "level", "self_edit_enabled", "self_edit_full"):
+    for k in ("look", "pet_faces", "pet_frames", "default_model", "think", "think_mode", "web", "allowed_dirs", "level", "self_edit_enabled", "self_edit_full", "llmlog_enabled"):
         if k in body:
             s[k] = body[k]
     if "trash_dir" in body:                 # 存储卡片里改的待删除位置；空的就回到 hub.json 的
@@ -315,6 +790,26 @@ async def delete_conv(cid: str):
     return {"ok": True}
 
 
+ATTACH_DIR = os.path.join(SANDBOX, "对话附图")
+
+
+@app.post("/api/convs/attach")
+async def conv_attach(req: Request, name: str = "图片"):
+    """对话框里粘贴、拖入、选择的图片：存到 沙箱\\对话附图（请求体就是图片本身），发送消息时带上返回的路径。"""
+    data = await req.body()
+    try:
+        ocr.prepare(data)                      # 只用来检查：格式、大小、能不能打开
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    ext = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif", "image/bmp": ".bmp"}[ocr._mime(data)]
+    stem = re.sub(r'[\\/:*?"<>|\s]+', "_", os.path.splitext(os.path.basename(name))[0]).strip("._")[:40] or "图片"
+    os.makedirs(ATTACH_DIR, exist_ok=True)
+    p = os.path.join(ATTACH_DIR, f"{time.strftime('%Y%m%d-%H%M%S')}_{os.urandom(3).hex()}_{stem}{ext}")
+    with open(p, "xb") as f:
+        f.write(data)
+    return {"path": p, "show": display(p)}
+
+
 @app.post("/api/convs/{cid}/send")
 async def send(cid: str, req: Request):
     body = await req.json()
@@ -324,9 +819,17 @@ async def send(cid: str, req: Request):
     if not text:
         raise HTTPException(400, "消息是空的")
     s = load_settings()
+    images = []
+    for p in (body.get("images") or [])[:agent.USER_IMAGES]:
+        p = os.path.realpath(str(p))
+        if not (p.startswith(os.path.realpath(ATTACH_DIR) + os.sep) and os.path.isfile(p)):
+            raise HTTPException(400, "附图找不到了，请重新放一次")
+        images.append(p)
     try:
-        run = agent.start(cid, text, body.get("model") or s["default_model"], bool(body.get("think", s["think"])), bool(body.get("web", s["web"])),
-                          body.get("level") or s["level"], body.get("profile"))
+        # 思考档位：think_mode（off / short / auto / long）优先；旧的 think 开关 = auto / off
+        tm = body.get("think_mode") or s.get("think_mode") or ("auto" if body.get("think", s["think"]) else "off")
+        run = agent.start(cid, text, body.get("model") or s["default_model"], tm, bool(body.get("web", s["web"])),
+                          body.get("level") or s["level"], body.get("profile"), images)
     except RuntimeError as e:
         raise HTTPException(409, str(e))
     return {"run": run.id}
@@ -1244,17 +1747,36 @@ async def job_stop(jid: str):
 # ---------------------------------------------------------------- 图像（图片、视频）
 @app.get("/api/img/info")
 async def img_info():
+    skipped = await asyncio.to_thread(image.refresh_user_models)      # 用户新放进 checkpoints 的底模
     ok, vok = image.available(), image.video_available()
     os.makedirs(image.VIDEO_DIR, exist_ok=True)           # 新建子文件夹要先有 沙箱\视频
-    return {"models": [{"id": k, "name": m["name"], "ok": ok[k], "kind": m["kind"]} for k, m in image.MODELS.items()],
+    return {"models": [{"id": k, "name": m["name"], "ok": ok[k], "kind": m["kind"], "user": m.get("user", False)} for k, m in image.MODELS.items()],
+            "ckpt_dir": image.ckpt_dir(), "ckpt_skipped": [{"name": n, "why": w} for n, w in skipped],
             "sizes": {k: f"{w}×{h}" for k, (w, h) in image.SIZES.items()}, "presets": image.load_presets(), "history": image.history(),
             "folders": image.folders(),
             "video_models": [{"id": k, "name": m["name"], "ok": vok[k], "secs": m["secs"]} for k, m in image.VIDEO_MODELS.items()],
             "video_folders": image.folders(image.VIDEO_DIR),
+            "writers": image.writers(), "writer_default": CFG["models"]["fast"],      # 视频导演、扩写可选的模型
             "loras": image.loras(), "lora_dir": image.lora_dir(),
             "model_arch": {**{k: m["kind"] for k, m in image.MODELS.items()}, **{k: m["arch"] for k, m in image.VIDEO_MODELS.items()}},
             "video_steps": {k: m["steps"] for k, m in image.VIDEO_MODELS.items()},
+            # 滑块：视频模型的内置默认（时长 5 秒、步数、shift；图片的在 image_defaults，已知 LoRA 的在 loras 里），和用户“设为默认”存下的 tune
+            "video_base": {k: {"secs": 5, "steps": m["steps"], "shift_video": m.get("shift", (12.0, 3.0))[0],
+                               "shift_audio": m.get("shift", (12.0, 3.0))[1]} for k, m in image.VIDEO_MODELS.items()},
+            "tune": image.load_tune(),
             "image_defaults": {k: {"steps": m["steps"], "cfg": m["cfg"]} for k, m in image.MODELS.items()}}
+
+
+@app.post("/api/img/director")
+async def img_director(req: Request):
+    """视频导演的一轮（视频页侧栏）：{messages: [{role, text, updated}], script, secs, size, roles, model} → {job, agent_busy}。
+    事件走 /api/jobs/{job}/events：start {name}、delta {text}、result {note, script, name, stopped}、done；script 为 null 表示这轮没改脚本。"""
+    body = await req.json()
+    try:
+        job = image.start_director(body)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"job": job.id, "agent_busy": _agent_busy()}
 
 
 @app.post("/api/img/loras/open")
@@ -1293,6 +1815,21 @@ async def img_lora_upload(req: Request, name: str):
     return {"name": name, "loras": image.loras()}
 
 
+@app.put("/api/img/tune")
+async def img_tune(req: Request):
+    """滑块的“设为默认”：{scope: "model" | "lora", key: 模型 id 或 LoRA 文件名, values: {strength, secs, steps, shift_video, shift_audio, cfg} 或 null}。
+    null 删掉，回到内置默认。存在 data/image_tune.json。"""
+    b = await req.json()
+    scope, key, values = b.get("scope"), str(b.get("key") or ""), b.get("values")
+    if not key or len(key) > 500 or (scope == "model" and key not in image.MODELS and key not in image.VIDEO_MODELS):
+        raise HTTPException(400, "模型或 LoRA 不对")
+    try:
+        d = image.save_tune(scope, key, values)
+    except (TypeError, ValueError) as e:
+        raise HTTPException(400, f"数值不对：{e}")
+    return {"tune": d}
+
+
 @app.put("/api/img/presets")
 async def img_presets(req: Request):
     items = (await req.json()).get("presets")
@@ -1325,7 +1862,14 @@ async def img_start(req: Request):
     elif not (body.get("prompt") or "").strip():
         raise HTTPException(400, "提示词是空的")
     if body.get("kind") == "video":
-        if body.get("path") or body.get("image"):           # 首帧图可以不给：不给就是文生视频
+        if body.get("refs"):                                # 多张图：[{path 或 image, role: first / last / ref}]，顺序就是 <图N>
+            refs = body["refs"]
+            roles = [x.get("role") for x in refs if isinstance(x, dict)]
+            if len(roles) != len(refs) or len(refs) > image.MAX_REFS or any(r not in ("first", "last", "ref") for r in roles) \
+                    or roles.count("first") > 1 or roles.count("last") > 1:
+                raise HTTPException(400, f"参考图最多 {image.MAX_REFS} 张，首帧、尾帧各最多一张")
+            data = [(_image(x)[0], x["role"]) for x in refs]
+        elif body.get("path") or body.get("image"):         # 首帧图可以不给：不给就是文生视频
             data, _ = _image(body)
         if body.get("model") and body["model"] not in image.VIDEO_MODELS and body["model"] not in image.LEGACY_VIDEO:
             raise HTTPException(400, "没有这个视频模型")

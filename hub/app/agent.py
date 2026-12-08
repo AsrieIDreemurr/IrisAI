@@ -25,17 +25,23 @@ MAX_STEPS = 100         # 一次运行最多调用模型几次（读一段代码
 STEPS = {"quick": 40, "standard": 80, "strict": 100}
 LOG_KEEP = 40           # 工作记录最多留几条
 HIST_TARGET = 0.75      # 历史超长时一次压到上限的多少（以前 65%，压得太狠，刚读的代码也被压掉，模型只好重读）
-KEEP_STEPS = 3          # 压缩时最近几步原样保留
+KEEP_STEPS = 3          # 压缩时最近几步原样保留（>=128K 大窗口放宽到 6 步）
+KEEP_STEPS_LARGE = 6
 IDLE_WARN, IDLE_STOP = 10, 20   # 连续几步没有新进展：提醒一次 / 停下
-CTX = {k: int(e["agent_ctx"]) for k, e in M.items() if e.get("agent_ctx")}   # Agent 自己用的上下文（模型清单的 agent_ctx，预留 8k 给验收员）
+CTX = {k: int(e["agent_ctx"]) for k, e in M.items() if e.get("agent_ctx")}   # Agent 自己用的上下文（模型清单的 agent_ctx，预留 8k–16k 给验收员与回复）
 HISTORY_CHARS = {model: ctx * 5 for model, ctx in CTX.items()}  # hratio 最低 0.2 token/字；实际预算还扣除固定开销、回答和图片
 IMAGE_TOKENS = 900      # 一张截图大约占多少 token
-REPLY_RESERVE = 3500    # 给回答留的 token
-SPILL_CHARS = 4000      # 工具结果超过这么长就存文件，上下文里只留头尾
+USER_IMAGES = 4         # 一条消息最多附几张图
+USER_IMAGE_PIXELS = 900_000    # 用户附的图送进模型前缩到这个像素数以内（约 900 token，和截图差不多）；原图留在沙箱
+REPLY_RESERVE = 3500    # 给回答留的 token（>=128K 大窗口按 8192 预留）
+SPILL_CHARS = 4000      # 工具结果超过这么长就存文件，上下文里只留头尾（>=128K 大窗口放宽到 12000）
+SPILL_CHARS_LARGE = 12000
 GATE_MAX = 8            # 结束核对最多拦几次
 GATE_STALL = 3          # 连续几次被拦都没有进展（没改文件、没做验证、问题没减少）就放行
 REVIEW_MAX = 2          # 独立验收最多几轮
 THINK_LIMIT = 8000
+# 思考档位（2026-11-23 用户要的，对话框的“思考”下拉）：(开不开, 固定上限字数)。auto 的上限按模型速度算（约想 90 秒），见 _loop
+THINK_MODES = {"off": (False, None), "short": (True, 1500), "auto": (True, None), "long": (True, 16000)}
 RUNS = {}               # run_id -> Run
 ACTIVE = {}             # conv_id -> run_id
 
@@ -172,11 +178,17 @@ class Run:
         store.set_state(self.conv, self.st)
 
 
-def start(conv_id, text, model, think, web, level="standard", profile=None):
+def start(conv_id, text, model, think, web, level="standard", profile=None, images=()):
+    """images：用户在对话框里附的图（已存进 沙箱\\对话附图 的完整路径），第一步请求时直接附给模型。"""
     prune_runs()
     if conv_id in ACTIVE and not RUNS[ACTIVE[conv_id]].done:
         raise RuntimeError("这个对话还在运行，等它结束或先停止。")
     run = Run(conv_id)
+    run.user_images = list(images or [])[:USER_IMAGES]
+    # think：THINK_MODES 的档位名（off / short / auto / long）；旧调用传 True / False，等于 auto / off
+    mode = think if think in THINK_MODES else ("auto" if think else "off")
+    think, run.think_fixed = THINK_MODES[mode]
+    run.think_mode = mode
     run.profile = "lite" if profile == "lite" else None
     if run.profile:          # 轻量版：固定 9B、快速档、不思考、最多 15 步
         model, think, level = LITE_MODEL, False, "quick"
@@ -217,14 +229,14 @@ def _compact_args(name, args_json, latest_write):
     return json.dumps(a, ensure_ascii=False)
 
 
-def history(run, max_chars):
+def history(run, max_chars, keep_steps=KEEP_STEPS):
     """历史原样组装，超过预算时统一交给 _fit 一次压缩到位。"""
     # 程序提醒仍只放当前状态；跨轮不再自行折叠工具调用、截短结果或改写旧写入参数。
     raw = [m for m in store.get_msgs(run.conv) if not (m.get("meta") or {}).get("system")]
     run.folded = 0
     msgs = [{k: m[k] for k in ("role", "content", "tool_calls", "tool_call_id") if k in m} for m in raw]
     # _fit 沿用既有预算、压缩目标和固定边界；未超预算时保持历史前缀不变。
-    return _fit(run, raw, msgs, max_chars)
+    return _fit(run, raw, msgs, max_chars, keep_steps=keep_steps)
 
 
 def _squeeze(m, tool=None):
@@ -246,11 +258,11 @@ def _squeeze(m, tool=None):
     return m
 
 
-def _fit(run, raw, msgs, max_chars):
+def _fit(run, raw, msgs, max_chars, keep_steps=KEEP_STEPS):
     """历史超长时从前面去掉整轮、再压短较早的消息。
 
-    为了让模型那边的提示词缓存能复用：超长时一次压到上限的 65%，之后去掉和压缩的范围保持不动，
-    直到再次超长。否则每一步的压缩边界都往后挪一点，前缀每步都变，缓存全部失效（3.8 每步要多读 20 秒）。
+    为了让模型那边的提示词缓存能复用：超长时一次压到上限的 75%，之后去掉和压缩的范围保持不动，
+    直到再次超长。否则每一步的压缩边界都往后挪一点，前缀每步都变，缓存全部失效。
     """
     n = len(msgs)
     size = [len(json.dumps(m, ensure_ascii=False)) for m in msgs]
@@ -262,7 +274,7 @@ def _fit(run, raw, msgs, max_chars):
     pinned = set(getattr(run, "pinned", []))
     # 最近几步原样保留（按步数，不按条数：一步并行读两个文件就有三条消息）
     asst = [i for i, m in enumerate(msgs) if m["role"] == "assistant"]
-    keep = min(asst[-KEEP_STEPS] if len(asst) >= KEEP_STEPS else 0, n - 4)
+    keep = min(asst[-keep_steps] if len(asst) >= keep_steps else 0, n - 4)
 
     def squeezable(i):
         return cut < i < min(sq, n - 4) and msgs[i].get("tool_call_id") not in pinned
@@ -389,15 +401,47 @@ def state_message(run, web, step, vision):
     text = "\n".join(lines)
     if not run.images:
         return {"role": "user", "content": text}
+    user = getattr(run, "images_from_user", False)
+    run.images_from_user = False
     if not vision:
         run.images = []
-        return {"role": "user", "content": text + "\n（当前模型不能看图，截图已保存，换用 Qwen3.6 才能看）"}
-    parts = [{"type": "text", "text": text + "\n下面是 view_result 的截图，按顺序对应工具结果里的说明："}]
-    for p in run.images[:run.max_images]:
-        mime = mimetypes.guess_type(p)[0] or "image/jpeg"
-        parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64," + base64.b64encode(open(p, "rb").read()).decode()}})
+        return {"role": "user", "content": text + ("\n（用户附了图，但当前模型不能看图。图里的文字可以用 ocr_image 识别；要看画面，请用户换用能看图的模型）"
+                                                   if user else "\n（当前模型不能看图，截图已保存，换用能看图的模型才能看）")}
+    head = ("\n下面是用户这条消息附的图，顺序和消息末尾“附图”里的路径一致（送来的是缩小版；细小的文字看不清时，用 ocr_image 识别原图）："
+            if user else "\n下面是 view_result 的截图，按顺序对应工具结果里的说明：")
+    parts = [{"type": "text", "text": text + head}]
+    for p in run.images[:USER_IMAGES if user else run.max_images]:
+        try:
+            url = _image_url(p, USER_IMAGE_PIXELS) if user else (
+                f"data:{mimetypes.guess_type(p)[0] or 'image/jpeg'};base64," + base64.b64encode(open(p, "rb").read()).decode())
+        except Exception:
+            parts[0]["text"] += f"\n（{display(p)} 打不开，已跳过）"
+            continue
+        parts.append({"type": "image_url", "image_url": {"url": url}})
     run.images = []
     return {"role": "user", "content": parts}
+
+
+def _image_url(p, max_px):
+    """用户附的图：超过 max_px 像素就按比例缩小；不是 PNG、JPG 的（WebP、GIF、BMP）转成 PNG 或 JPG，模型那边都认。"""
+    import io
+    import math
+    from PIL import Image
+    with Image.open(p) as im:
+        w, h = im.size
+        fmt = (im.format or "").upper()
+        if w * h <= max_px and fmt in ("PNG", "JPEG"):
+            return f"data:image/{fmt.lower()};base64," + base64.b64encode(open(p, "rb").read()).decode()
+        im = im.convert("RGBA" if im.mode in ("RGBA", "LA", "P") else "RGB")
+        if w * h > max_px:
+            k = math.sqrt(max_px / (w * h))
+            im = im.resize((max(1, round(w * k)), max(1, round(h * k))), Image.LANCZOS)
+        out = io.BytesIO()
+        if im.mode == "RGB":
+            im.save(out, "JPEG", quality=90)
+            return "data:image/jpeg;base64," + base64.b64encode(out.getvalue()).decode()
+        im.save(out, "PNG")
+        return "data:image/png;base64," + base64.b64encode(out.getvalue()).decode()
 
 
 # ---------------------------------------------------------------- 主流程
@@ -438,7 +482,12 @@ async def _main(run, text, model, think, web):
         run.user_text = text
         run.st["level"] = run.level
         run.save()
-        store.add_msg(run.conv, {"role": "user", "content": text}, {"run": run.id, "loop_events": 1})
+        imgs = [p for p in getattr(run, "user_images", []) if os.path.isfile(p)]
+        # 附图的路径写进消息正文：之后几轮模型还能用 view_result、ocr_image 按路径再看；界面按 meta.images 显示缩略图
+        content = text + ("\n\n（附图：" + "；".join(display(p) for p in imgs) + "）" if imgs else "")
+        store.add_msg(run.conv, {"role": "user", "content": content}, {"run": run.id, "loop_events": 1, **({"images": imgs} if imgs else {})})
+        if imgs:
+            run.images, run.images_from_user = imgs, True
         store.update_conv(run.conv, model=model)
         run.emit({"type": "start", "model": model, "level": run.level})
         run.emit({"type": "project", "path": proj, "show": display(proj)})
@@ -551,9 +600,15 @@ async def _loop(run, model, allow_think, web):
     vision = model not in NO_VISION
     run.need_think = allow_think
     ctx_tokens = CTX.get(model, 16384)
+    large_ctx = ctx_tokens >= 131072
+    run.spill_chars = SPILL_CHARS_LARGE if large_ctx else SPILL_CHARS
+    keep_steps = KEEP_STEPS_LARGE if large_ctx else KEEP_STEPS
+    reply_reserve = 8192 if large_ctx else REPLY_RESERVE
     run.max_images = 4 if ctx_tokens >= 32768 else 2
     run.hratio = getattr(run, "hratio", 0.5)    # 历史部分每个字大约多少 token，每次请求后按实际用量校准
     run.think_limit = int((ctx_tokens and M.get(model, {}).get("think_limit")) or 2500)   # 清单的 think_limit   # 第一次请求前还不知道速度
+    if getattr(run, "think_fixed", None):          # 选了“短”“长”：上限固定，不按速度改
+        run.think_limit = run.think_fixed
     shrink, overflow = 1.0, 0
     try:
         _seed_trace(run)
@@ -568,8 +623,8 @@ async def _loop(run, model, allow_think, web):
         _flush_reminder(run, step)
         think = allow_think and run.need_think
         # 按模型的上下文大小定历史长度：总量 = 上下文 − 给回答留的 − 截图占的
-        n_img = min(len(run.images), run.max_images) if vision else 0
-        budget_tokens = (ctx_tokens - REPLY_RESERVE - n_img * IMAGE_TOKENS) * shrink
+        n_img = min(len(run.images), USER_IMAGES if getattr(run, "images_from_user", False) else run.max_images) if vision else 0
+        budget_tokens = (ctx_tokens - reply_reserve - n_img * IMAGE_TOKENS) * shrink
         # 固定开销：系统提示词 + 工具说明（约 8000 字，每次请求都要发） + 当前状态
         # 对话附带的规范（默认带行文规范）接在系统提示后面；内容不变时前缀不变，缓存照样能复用
         # 对话选了人格（knowledge\人格）时，人格卡接在工作规则之后、规范之前；随手问（轻量版）也能选人格，但不带规范
@@ -582,13 +637,19 @@ async def _loop(run, model, allow_think, web):
         # 固定部分（系统提示词 + 工具说明）用模型自己的分词器数一次 token；以前按字数估，英文 JSON 被高估，历史只剩一半
         fixed_tok = await _fixed_tokens(model, system, schemas)
         max_chars = int(min(HISTORY_CHARS.get(model, ctx_tokens * 5), max(3000, (budget_tokens - fixed_tok - STATE_TOKENS) / run.hratio)))
-        hist = history(run, max_chars)
+        hist = history(run, max_chars, keep_steps=keep_steps)
         state = state_message(run, web, step, vision)
         msgs = [{"role": "system", "content": system}] + hist + [state]
+        carry = getattr(run, "carry_think", None)
+        if carry:          # 上一步思考到了用户选的上限：把已经想到的只附在这一次请求里（不进历史、不显示），接着直接答
+            msgs.append({"role": "user", "content": "<系统提醒>你刚才的思考到了字数上限，下面是你已经想到的内容。不要从头再想，"
+                                                    "基于它直接给出回答或下一步操作。\n<已有思考>\n" + carry + "\n</已有思考></系统提醒>"})
+            run.carry_think = None
         hist_chars = (len(json.dumps(hist, ensure_ascii=False)) +
                       len(json.dumps(state["content"] if isinstance(state["content"], str) else state["content"][0], ensure_ascii=False)))
         run.emit({"type": "llm", "model": model, "think": think})
         t0 = time.time()
+        first_tok = None
         result, last_prog, reasoning, checked, looped = None, 0, [], 0, None
         emo = EmoteFilter() if getattr(run, "persona", None) else None   # 开了人格：回答里的〔表情〕换成 emote 事件
 
@@ -597,15 +658,19 @@ async def _loop(run, model, allow_think, web):
                 run.emit({"type": "emote", "face": f})
             if text:
                 run.emit({"type": "delta", "text": text})
-        # Qwen 官方建议：思考模式 0.6 / 0.95；不思考 0.7 / 0.8。量化模型开思考时加重复惩罚
+        # Qwen 官方建议：思考模式 0.6 / 0.95；不思考 0.7 / 0.8。量化模型开思考时加重复惩罚。
+        # 模型清单里写了 sampling 的（例如 Qwen4：思考 1.0 / presence 0）用它自己的那一档覆盖
         params = ({"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0, "presence_penalty": 1.5} if think
                   else {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0})
+        params.update(M.get(model, {}).get("sampling", {}).get("think" if think else "nothink", {}))
         try:
             async for kind, val in _stream(model, msgs, schemas, think, params):
                 if kind == "overflow":
                     raise _Overflow()
                 if kind == "badtool":
                     raise _BadTool()
+                if kind in ("content", "think", "tool") and first_tok is None:
+                    first_tok = time.time()
                 if kind == "content":
                     out(*emo.feed(val)) if emo else out(val)
                 elif kind == "think":
@@ -648,8 +713,13 @@ async def _loop(run, model, allow_think, web):
             run.hratio = max(0.2, min(1.2, (usage["prompt_tokens"] - fixed_tok - n_img * IMAGE_TOKENS) / hist_chars))
         if looped:
             _log_loop_event(run, model, step, "thinking_loop", sum(map(len, reasoning)), looped)
-            run.emit({"type": "notice", "text": f"思考{looped}，已中止。这一步改为不思考直接做。"})
             run.need_think = False
+            if looped.startswith("超过") and getattr(run, "think_fixed", None):
+                # 用户选的“短”“长”到了上限：不是想歪了，把已经想的带给下一步，接着直接回答（2026-11-23）
+                run.carry_think = "".join(reasoning)[-6000:]
+                run.emit({"type": "notice", "text": f"思考到了上限（{run.think_limit} 字），接着直接回答。"})
+            else:
+                run.emit({"type": "notice", "text": f"思考{looped}，已中止。这一步改为不思考直接做。"})
             continue
         msg, finish = result["message"], result["finish"]
         if emo and msg.get("content"):
@@ -666,11 +736,23 @@ async def _loop(run, model, allow_think, web):
                 msg["content"] = cleaned
                 run.emit({"type": "final", "text": cleaned})
         tm = result.get("timings") or {}
-        meta = {"sec": round(time.time() - t0, 1), "model": model, "think_chars": len(result["reasoning"]), "think": result["reasoning"][:20000],
-                "gen_tps": round(tm.get("predicted_per_second", 0), 1), "finish": finish, "ctx": ctx_tokens,
-                "prompt_n": tm.get("prompt_n"), "cache_n": tm.get("cache_n"), "pp_tps": round(tm.get("prompt_per_second") or 0)}
+        now = time.time()
+        sec = round(now - t0, 1)
+        # Seppia 等 OpenAI 兼容引擎只返回 usage 不返回 llama.cpp 的 timings；从 usage 补齐 prompt_n / cache_n / gen_tps
+        cached_tok = (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+        ptok = usage.get("prompt_tokens")
+        ctok = usage.get("completion_tokens") or 0
+        prompt_n = tm.get("prompt_n") if tm.get("prompt_n") is not None else (max(0, ptok - cached_tok) if ptok is not None else None)
+        cache_n = tm.get("cache_n") if tm.get("cache_n") is not None else (cached_tok if ptok is not None else None)
+        gen_tps = tm.get("predicted_per_second") or 0
+        if not gen_tps and ctok > 0:
+            gen_s = (now - first_tok) if first_tok and now > first_tok else max(now - t0, 0.05)
+            gen_tps = ctok / gen_s
+        meta = {"sec": sec, "model": model, "think_chars": len(result["reasoning"]), "think": result["reasoning"][:20000],
+                "gen_tps": round(gen_tps, 1), "finish": finish, "ctx": ctx_tokens,
+                "prompt_n": prompt_n, "cache_n": cache_n, "pp_tps": round(tm.get("prompt_per_second") or 0)}
         # 思考上限按速度定：大约“想 90 秒”能写的字数，2000–8000。慢模型（3.8 每秒 12–17 字）不再白想 4 分钟
-        if meta["gen_tps"] > 0:
+        if meta["gen_tps"] > 0 and not getattr(run, "think_fixed", None):
             run.think_limit = int(max(2000, min(THINK_LIMIT, meta["gen_tps"] * 90)))
         store.add_msg(run.conv, msg, meta)
         run.emit({"type": "llm_done", **{k: v for k, v in meta.items() if k != "think"}})
@@ -777,10 +859,11 @@ def _publish_acceptance(run, unfinished=None):
     run.emit({"type": "acceptance", "criteria": st.get("criteria", []), "unfinished": st["unfinished"], "final": True})
 
 
-REVIEW_PROMPT = """你是验收员。执行者的结论没有给你，你只能根据下面给出的证据（运行输出、截图）判断。
-对每条标准，先在 reason 里写证据里实际看到了什么（具体数值、截图里的样子），再下结论；证据里找不到的，就当没有做到。
+REVIEW_PROMPT = """你是独立验收员，默认对“已做到”保持怀疑。执行者的自评结论没有给你，你只能依据下面提供的原始证据（运行输出、退出码、截图）反向核验。
+对每条标准，先在 reason 里引用证据中实际看到的原始数值、输出或画面细节，再下结论；证据里查不到直接依据的，一律判 pass=false。
 判为不通过的情况：
 - 证据里没有标准要求的操作。例如标准要求拖动、点击，证据里却没有模拟拖动或点击。
+- 证据里存在非零退出码、异常堆栈、页面报错或语法问题，而标准要求正常运行。
 - 标准要求最终状态（停下来、恢复原样、回到圆形），证据里却没有足够长的运行、拿不出最后几帧的数值，或者最后几帧的数值并没有达到。
 - 数值和标准对不上，或者执行者把“趋势对了”当成“做到了”。
 - 截图里看不出标准说的效果。例如标准说半透明，但球背后是纯色背景、看不到任何被遮挡的东西，这张截图证明不了半透明。
@@ -791,25 +874,76 @@ REVIEW_PROMPT = """你是验收员。执行者的结论没有给你，你只能�
 - 停下后的状态对不对：缩放有没有回到 1、形状有没有恢复、有没有越过边界；
 - 页面有没有报错。
 判断坐标、边界时，以证据里写明的尺寸为准；证据没给尺寸时不要自己假设，写“证据缺少尺寸，无法判断”。
-只输出一个 JSON，不要输出其他文字：
-{"results": [{"index": 1, "pass": true, "reason": "一句话依据"}], "other": "标准没覆盖的问题，没有就写空字符串"}"""
+必须逐条覆盖全部标准编号（不能漏评任何一条），只输出一个合法 JSON 对象，不要输出其他文字：
+{"results": [{"index": 1, "pass": true, "reason": "一句话原始证据依据"}], "other": "标准没覆盖的问题，没有就写空字符串"}"""
+
+
+def _extract_json_obj(text):
+    """从模型输出中提取第一个完整平衡的 JSON 对象，避免贪婪正则被多余花括号破坏。"""
+    dec = json.JSONDecoder()
+    for i, ch in enumerate(text or ""):
+        if ch == "{":
+            try:
+                obj, _ = dec.raw_decode(text, i)
+                if isinstance(obj, dict):
+                    return obj
+            except ValueError:
+                continue
+    return {}
 
 
 async def _review(run, model, vision):
     st = run.st
     run.emit({"type": "review", "status": "running"})
+    criteria = st.get("criteria") or []
+    # 程序确定性预检：不依赖同模型主观判断，直接拦下带退出码报错/页面报错/语法问题/无证据的“通过”项
+    hard_issues = []
+    for i, c in enumerate(criteria, 1):
+        if c.get("status") != "通过":
+            continue
+        evs = c.get("evidence") or []
+        if not evs:
+            c["status"], c["note"] = "待复验", "程序预检：缺少验证证据"
+            hard_issues.append(f"第 {i} 条（{c['standard']}）：缺少验证证据")
+            continue
+        bad = []
+        for e in evs[-2:]:
+            if e.get("exit") not in (None, 0):
+                bad.append(f"{e['title']} 退出码 {e['exit']}")
+            if e.get("page_errors"):
+                bad.append(f"{e['title']} 页面报错 {e['page_errors']} 个")
+            if e.get("problems"):
+                bad.append(f"{e['title']} 语法问题 {e['problems']} 个")
+        if bad:
+            why = "；".join(bad)
+            c["status"], c["note"] = "待复验", f"程序预检：{why}"
+            hard_issues.append(f"第 {i} 条（{c['standard']}）：证据存在错误（{why}）")
+    if hard_issues:
+        run.save()
+        run.emit({"type": "review", "status": "done", "results": [], "other": "", "issues": hard_issues})
+        run.emit({"type": "acceptance", "criteria": criteria, "unfinished": []})
+        return hard_issues
+
     lines = [f"对话的第一句：{st.get('requirement', '')}"]
     for x in st.get("asks", [])[:-1][-3:]:
         lines.append(f"用户后来的要求：{x}")
     if run.user_text != st.get("requirement"):
         lines.append(f"用户最新的话（这次的任务以它为准）：{run.user_text[:600]}")
     images = []
-    for i, c in enumerate(st.get("criteria", []), 1):
+    for i, c in enumerate(criteria, 1):
         # 不给执行者登记的结论和说明：同一个模型看到自己的结论容易顺着判，只看证据
         lines.append(f"\n标准 {i}：{c['standard']}\n验证方法：{c['method']}")
         for e in c.get("evidence", [])[-2:]:
             ops = "，模拟操作：" + "、".join(e["actions"]) if e.get("actions") else "，没有模拟操作"
-            lines.append(f"证据（{e['title']}{ops}）：\n{e['summary']}")
+            extra_m = []
+            if e.get("exit") is not None:
+                extra_m.append(f"退出码 {e['exit']}")
+            if e.get("page_errors"):
+                extra_m.append(f"页面报错 {e['page_errors']}")
+            if e.get("problems"):
+                extra_m.append(f"语法问题 {e['problems']}")
+            tag = ("，" + "、".join(extra_m)) if extra_m else ""
+            lines.append(f"证据（{e['title']}{ops}{tag}）：\n{e['summary']}")
             images += [p for p in e.get("images", []) if os.path.exists(p)]
     content = "\n".join(lines)
     images = list(dict.fromkeys(images))[-3:]
@@ -820,23 +954,31 @@ async def _review(run, model, vision):
     try:
         out, _ = await llm.complete(model, [{"role": "system", "content": REVIEW_PROMPT}, {"role": "user", "content": content}],
                                     max_tokens=1500, temperature=0.2, top_p=0.8, chat_template_kwargs={"enable_thinking": False})
-        m = re.search(r"\{.*\}", out, re.S)
-        data = json.loads(m.group(0)) if m else {}
+        data = _extract_json_obj(out)
+        if not isinstance(data.get("results"), list) or not data.get("results"):
+            raise ValueError("验收员返回缺少有效的 results 列表")
     except Exception as e:
-        run.emit({"type": "review", "status": "error", "text": f"验收员没有给出结果：{e}"})
+        run.emit({"type": "review", "status": "error", "text": f"验收员没有给出有效结果：{e}"})
         return []
     issues = []
+    seen = set()
     for r in data.get("results", []):
         i = int(r.get("index", 0))
-        if 1 <= i <= len(st.get("criteria", [])) and not r.get("pass"):
-            c = st["criteria"][i - 1]
-            c["status"], c["note"] = "待复验", f"验收员：{r.get('reason', '')}"
-            issues.append(f"第 {i} 条（{c['standard']}）：{r.get('reason', '')}")
+        if 1 <= i <= len(criteria):
+            seen.add(i)
+            if not r.get("pass"):
+                c = criteria[i - 1]
+                c["status"], c["note"] = "待复验", f"验收员：{r.get('reason', '')}"
+                issues.append(f"第 {i} 条（{c['standard']}）：{r.get('reason', '')}")
+    for i, c in enumerate(criteria, 1):
+        if i not in seen:
+            c["status"], c["note"] = "待复验", "验收员未对该条给出结论"
+            issues.append(f"第 {i} 条（{c['standard']}）：验收员未给出明确结论，请补足清晰证据后复验")
     if (data.get("other") or "").strip():
         issues.append("标准之外：" + data["other"].strip())
     run.save()
     run.emit({"type": "review", "status": "done", "results": data.get("results", []), "other": data.get("other", ""), "issues": issues})
-    run.emit({"type": "acceptance", "criteria": st.get("criteria", []), "unfinished": []})
+    run.emit({"type": "acceptance", "criteria": criteria, "unfinished": []})
     return issues
 
 
@@ -988,8 +1130,9 @@ async def _call(run, ctx, c):
     out = _nudge(run, name, args, out, meta)
     if meta.get("verify") and name != "check_file" and run.level != "quick":
         run.need_think = True            # 拿到验证结果先想清楚对不对，再登记或修改
-    if len(out) > SPILL_CHARS and name != "read_file":     # read_file 自己按字数截，整段留在上下文里
-        out = _spill(name, out)
+    spill_lim = getattr(run, "spill_chars", SPILL_CHARS)
+    if len(out) > spill_lim and name != "read_file":     # read_file 自己按字数截，整段留在上下文里
+        out = _spill(name, out, spill_lim)
     run.emit({"type": "step", "id": c["id"], "title": title, "status": status, "sec": meta["sec"], "tool": name, "detail": detail,
               "result": out[:3000], **{k: meta[k] for k in ("image", "images", "file", "exit", "problems", "page_errors", "selfedit") if k in meta}})
     store.add_msg(run.conv, {"role": "tool", "tool_call_id": c["id"], "content": out}, meta)
@@ -1072,7 +1215,8 @@ def _track(run, name, args, out, meta):
         summary = out if len(out) <= 2400 else out[:1000] + "\n……（中间省略）……\n" + out[-1400:]
         acts = [a.get("type") or "代码" for a in (args.get("actions") or [])]
         st.setdefault("verifications", []).append({"title": meta["title"], "tool": name, "summary": summary, "images": imgs, "actions": acts,
-                                                   "watch": bool(args.get("watch"))})
+                                                   "watch": bool(args.get("watch")), "exit": meta.get("exit"),
+                                                   "page_errors": meta.get("page_errors", 0), "problems": meta.get("problems", 0)})
         st["verifications"] = st["verifications"][-6:]
         if name == "check_file":
             f = files.get(resolve(args.get("path")))
@@ -1178,12 +1322,14 @@ def _nudge(run, name, args, out, meta):
     return out
 
 
-def _spill(name, out):
+def _spill(name, out, limit=SPILL_CHARS):
     os.makedirs(OUT_DIR, exist_ok=True)
     f = os.path.join(OUT_DIR, f"{dt.datetime.now():%H%M%S}_{name}.txt")
     with open(f, "w", encoding="utf-8") as fh:
         fh.write(out)
-    return (out[:2500] + f"\n……（结果太长，共 {len(out)} 字，完整内容已存到 {display(f)}，需要时用 read_file 分段读）……\n" + out[-800:])
+    head = 6000 if limit >= SPILL_CHARS_LARGE else 2500
+    tail = 2000 if limit >= SPILL_CHARS_LARGE else 800
+    return (out[:head] + f"\n……（结果太长，共 {len(out)} 字，完整内容已存到 {display(f)}，需要时用 read_file 分段读）……\n" + out[-tail:])
 
 
 # ---------------------------------------------------------------- 重复检测

@@ -27,6 +27,9 @@ __pycache__/
 !/scripts/hub_processes.py
 !/scripts/hub_legacy_window.py
 !/scripts/startup_error.py
+!/scripts/launcher_util.py
+!/scripts/run_qwen4_seppia.py
+!/scripts/build_suffix_corpus.py
 !/scripts/start-llama-swap.ps1
 !/scripts/gen_models.py
 !/scripts/download_models.py

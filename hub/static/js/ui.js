@@ -35,8 +35,8 @@ export function popMenu(btn, items, onPick, opts = {}) {
   menu.className = 'menu';
   menu.setAttribute('role', 'listbox');
   menu.innerHTML = (opts.title ? `<div class="menu-h">${esc(opts.title)}</div>` : '') + items.map((it, k) => it.sep ? '<div class="menu-sep"></div>' : `
-    <button type="button" class="mi${it.on ? ' on' : ''}${it.off ? ' off' : ''}" data-k="${k}" ${it.off ? 'disabled' : ''} role="option" aria-selected="${!!it.on}">
-      <span class="ck">${it.on ? '✓' : ''}</span><span class="tx"><span class="lb">${esc(it.label)}</span>${it.desc ? `<span class="ds">${esc(it.desc)}</span>` : ''}</span></button>`).join('');
+    <button type="button" class="mi${it.on ? ' on' : ''}${it.off ? ' off' : ''}" data-k="${k}" ${it.off ? 'disabled' : ''} role="option" aria-selected="${!!it.on}"${it.desc ? ` title="${esc(it.desc)}"` : ''}>
+      <span class="ck">${it.on ? '✓' : ''}</span><span class="tx"><span class="lb">${esc(it.label)}</span></span></button>`).join('');   // 说明只放悬停提示（2026-12-05 精简界面）
   document.body.appendChild(menu);
   const r = btn.getBoundingClientRect(), mh = menu.offsetHeight, mw = Math.max(menu.offsetWidth, r.width);
   menu.style.minWidth = r.width + 'px';
@@ -52,7 +52,7 @@ export function popMenu(btn, items, onPick, opts = {}) {
   (menu.querySelector('.mi.on') || menu.querySelector('.mi:not(.off)'))?.focus();
 }
 
-// 把一个 <select> 换成同样风格的下拉按钮。选项上的 data-desc 会显示成说明
+// 把一个 <select> 换成同样风格的下拉按钮。选项上的 data-desc 是悬停提示
 export function enhanceSelect(sel) {
   if (sel.dataset.enhanced) return;
   sel.dataset.enhanced = '1';

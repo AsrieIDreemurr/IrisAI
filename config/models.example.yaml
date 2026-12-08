@@ -2,7 +2,7 @@
 #   - 调度器（llama-swap）的配置 config/llama-swap.yaml 由 scripts/gen_models.py 按它生成，开机脚本启动前也会自动生成一次。
 #   - 网页服务启动时读它：对话页列哪些模型、各功能用哪个、Agent 的上下文、能不能看图、设置页的模型表。改完要重启网页服务。
 #   - 模型和程序：双击 安装.bat，或者 hub\.venv\Scripts\python.exe scripts\download_models.py，按功能分组选着下；
-#     网页设置页的“模型”卡片里也能下。llama.cpp、llama-swap、ComfyUI 缺了会一起装到下面 paths 写的位置。
+#     网页设置页的“模型”卡片里也能下。llama.cpp、llama-swap、Seppia、ComfyUI 缺了会一起装到下面 paths 写的位置。
 # 相对路径按项目根目录算，一律用正斜杠。
 # 下面是作者机器（12 GB 显存、64 GB 内存）上的选择。显存、内存小的话换小一点的量化或模型（改 llama.model 和 download）。
 
@@ -20,7 +20,8 @@ scheduler:
 
 # 各功能用哪个模型（值是下面 models 里的 id）。chat、fast 必须有。
 roles:
-  chat: qwen3.6-35b-a3b             # 新对话默认、识字后的追问、桌宠台词
+  chat: qwen4-35b-a3b-seppia        # 新对话默认、识字后的追问、桌宠台词
+  write: qwen4-35b-a3b-seppia       # 精写默认
   fast: qwen3.5-9b-cpu              # 标题、标签转换、随手问、记忆整理（最好放 CPU 上常驻）
   ja_zh: sakura-14b-qwen3-v1.5      # 日→中翻译
   translate: hy-mt2-7b              # 其他语言翻译
@@ -38,19 +39,22 @@ download_groups:
   改图:   {desc: Qwen-Image 2.1：按一句话改图，也能生成写实、带文字的图，要 ComfyUI}
   视频:   {desc: 生成带声音的视频（MiniMax H3 + 加速 LoRA），要 ComfyUI 和 12 GB 以上显存}
   FastH3: {desc: 视频的另一个模型，动作更大，可选}
+  H3 图片: {desc: MiniMax H3 Image：写实、海报、画面里的文字，约 400 万像素，要 ComfyUI v0.45 以上和 12 GB 以上显存}
 
 # 每个模型的字段：
 #   name        短名字（状态栏、对话页、模型表）        title    调度器里的全名（可选）
 #   menu        写了就出现在对话页的模型列表里，值是旁边的说明（写 true 表示不要说明）
 #   device      gpu（默认，显卡上同一时间只放一个，切换时卸载上一个）或 cpu（常驻内存，不占显存）
-#   vision      能不能看图（Agent 截图、贴图要用）       agent_ctx  Agent 自己用多少上下文（比 ctx 少 8k 左右，留给验收员）
+#   vision      能不能看图（Agent 截图、贴图要用）       ctx / agent_ctx  总上下文与 Agent 可用上下文（launcher 模型需显式写 ctx）
 #   think_limit 思考最多多少 token 算正常（不写按 2500）  size     占用说明，模型表里显示
 #   启动方式三选一：
 #     llama:    {model, mmproj, ctx, args}  用 llama-server 跑；model、mmproj 相对 paths.models；args 是其余参数
-#     launcher: scripts/xxx.py              自己写的启动脚本，调度器用 paths.python 跑「脚本 端口」；可以再写 python: 换解释器
+#     launcher: scripts/xxx.py              自己写的启动脚本，调度器用 paths.python 跑「脚本 端口」；launcher_args 写附加参数，python: 换解释器
 #     comfyui:  true                        按 paths.comfy 启动 ComfyUI
 #   ttl         这个模型自己的空闲卸载秒数              check    调度器判断启动好了的地址（launcher 常用 /v1/models）
-#   unlisted    不出现在调度器的模型列表里              big、no_tokenize、startup_check  特殊的引擎才用，见 hub/app/agent.py
+#   unlisted    不出现在调度器的模型列表里              big、fast_fallback、no_tokenize、startup_check、random_seed  特殊引擎开关，见 hub/app/llm.py 与 agent.py
+#   sampling    这个模型自己的采样参数（可选）：{think: {...}, nothink: {...}}，键可以是 temperature、top_p、top_k、
+#               min_p、presence_penalty；没写的那一档用默认（思考 0.6 / 0.95 / presence 1.5，不思考 0.7 / 0.8）
 #   group       下载分组（见 download_groups）
 #   download    要下的文件：{repo, file, to} 或 {url, sha256, to}；repo 和 file 是 HuggingFace 上的，url 是别的地址（sha256 可选，用来校验）。
 #               to 不写就放 llama.model 所在文件夹，写了就放 paths.models/<to>；comfy:子目录 表示放 ComfyUI 的 models/子目录
@@ -58,23 +62,52 @@ download_groups:
 
 models:
   # ---------- 显卡 ----------
-  qwen3.6-35b-a3b:
+  # 默认主力：Seppia 跑 Unsloth Qwen4-35B-A3B UD-IQ4_XS（256K 上下文 + DFlash2 int4 + Suffix + SealKV 2-bit + 原生看图，按实时空闲显存动态分配预算）。
+  # 需要 NVIDIA 显卡（建议 12 GB 以上显存）与约 20.5 GB 空闲内存；内存较小或无 N 卡可改用下面注释里的 llama.cpp 配置。
+  qwen4-35b-a3b-seppia:
     group: 基础
-    name: Qwen3.6 35B
-    title: Qwen3.6 35B-A3B（主力：日常 / Agent / 看图）
-    menu: 默认
+    name: Qwen4 35B · Seppia
+    title: Qwen4 35B-A3B UD-IQ4_XS（主力：256K / Agent / 代码 / 看图）
+    menu: 默认 · 256K 4-bit（DFlash2+Suffix，看图，带缓存，要约 20.5 GB 空闲内存）
     vision: true
-    agent_ctx: 90112
+    ctx: 262144
+    agent_ctx: 245760
     think_limit: 8000
-    size: 21.4 GB，显卡 + 内存
-    llama:
-      model: llm/qwen3.6-35b-a3b/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf
-      mmproj: llm/qwen3.6-35b-a3b/mmproj-F16.gguf
-      ctx: 98304
-      args: -ctk q8_0 -ctv q8_0 -ub 2048 -b 2048 --spec-type ngram-mod --temp 0.6 --top-p 0.95 --top-k 20 --min-p 0
+    no_tokenize: true
+    startup_check: true
+    fast_fallback: true
+    random_seed: true
+    size: 32 GB 模型 + 0.8 GB DFlash2 + 0.9 GB 看图（占约 18.8 GB 内存）
+    launcher: scripts/run_qwen4_seppia.py
+    check: /v1/models
+    sampling:
+      think: {temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0, presence_penalty: 0}
+      nothink: {temperature: 0.7, top_p: 0.8, top_k: 20, min_p: 0, presence_penalty: 1.5}
     download:
-      - {repo: unsloth/Qwen3.6-35B-A3B-GGUF, file: Qwen3.6-35B-A3B-UD-Q4_K_M.gguf}
-      - {repo: unsloth/Qwen3.6-35B-A3B-GGUF, file: mmproj-F16.gguf}
+      - {repo: unsloth/Qwen4-35B-A3B-GGUF, file: UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf, to: llm/Qwen4-35B-A3B-UD-IQ4_XS}
+      - {repo: unsloth/Qwen4-35B-A3B-GGUF, file: UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf, to: llm/Qwen4-35B-A3B-UD-IQ4_XS}
+      - {repo: unsloth/Qwen4-35B-A3B-GGUF, file: mmproj-BF16.gguf, to: llm/Qwen4-35B-A3B-UD-IQ4_XS}
+      - {repo: RadixArk/Qwen4-35B-A3B-Dflash2, file: config.json, to: llm/Qwen4-35B-A3B-UD-IQ4_XS/dflash2}
+      - {repo: RadixArk/Qwen4-35B-A3B-Dflash2, file: model.safetensors, to: llm/Qwen4-35B-A3B-UD-IQ4_XS/dflash2}
+
+  # 备选主力（纯 llama.cpp，不依赖 Seppia；如需改用，取消注释并把 roles.chat 改为 qwen3.6-35b-a3b）：
+  # qwen3.6-35b-a3b:
+  #   group: 基础
+  #   name: Qwen3.6 35B
+  #   title: Qwen3.6 35B-A3B（llama.cpp 备选）
+  #   menu: 备选
+  #   vision: true
+  #   agent_ctx: 90112
+  #   think_limit: 8000
+  #   size: 21.4 GB，显卡 + 内存
+  #   llama:
+  #     model: llm/qwen3.6-35b-a3b/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf
+  #     mmproj: llm/qwen3.6-35b-a3b/mmproj-F16.gguf
+  #     ctx: 98304
+  #     args: -ctk q8_0 -ctv q8_0 -ub 2048 -b 2048 --spec-type ngram-mod --temp 0.6 --top-p 0.95 --top-k 20 --min-p 0
+  #   download:
+  #     - {repo: unsloth/Qwen3.6-35B-A3B-GGUF, file: Qwen3.6-35B-A3B-UD-Q4_K_M.gguf}
+  #     - {repo: unsloth/Qwen3.6-35B-A3B-GGUF, file: mmproj-F16.gguf}
 
   hy-mt2-7b:
     group: 翻译
@@ -142,6 +175,10 @@ models:
       - {group: 视频, repo: Comfy-Org/MiniMax-H3, file: vae/minimax_h3_audio_vae_fp32.safetensors, to: comfy:vae}
       - {group: 视频, repo: lightx2v/Minimax-h3-Turbo, file: minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors, to: comfy:loras}
       - {group: FastH3, repo: FastVideo/FastVideo-FastH3-Comfy, file: diffusion_models/fastvideo_fasth3_8step_v2_pruned_int8_convrot.safetensors, to: comfy:diffusion_models}
+      # H3 Image：文本编码器和视频是同一个文件（两个组都选时只下一次）
+      - {group: H3 图片, repo: Comfy-Org/MiniMax-H3-Image, file: diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors, to: comfy:diffusion_models}
+      - {group: H3 图片, repo: Comfy-Org/MiniMax-H3-Image, file: text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors, to: comfy:text_encoders}
+      - {group: H3 图片, repo: Comfy-Org/MiniMax-H3-Image, file: vae/minimax_h3_image_vae_fp16.safetensors, to: comfy:vae}
 
   # ---------- CPU 常驻 ----------
   qwen3.5-9b-cpu:

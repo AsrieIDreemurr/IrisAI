@@ -6,6 +6,7 @@ import { initPet, loadFaces, loadLines, tellDesktop, deskSurfaces, setPetFaces, 
 import { openAsk, placeAsk } from './petchat.js';
 import { STORAGE_CARD, initStorage } from './storage.js';
 import { MODELS_CARD, initModels } from './models.js';
+import { EXTAPI_CARD, initExtApi } from './extapi.js';
 
 const DEFAULTS = { accent: '#5b8def', radius: 10, fs: 14, density: 'normal', mode: 'system', deco: 'on', mascot: 'on', mascotSrc: '', skin: 'default', petMode: 'web', lang: 'zh' };   // petMode：桌宠在网页里 / 桌面上
 const root = document.documentElement;
@@ -89,7 +90,8 @@ export function initLook() {
   if (window.I18N && I18N.lang !== look.lang) { I18N.set(look.lang); return; }   // 别的设备改过语言：跟着换（会刷新页面）
   setPetFaces(settings.data.pet_faces); setPetFrames(settings.data.pet_frames);       // 桌宠表情搭配（入口页“调整布局 → 表情… → 桌宠”里改）
   const panel = document.getElementById('set-body');
-  const row = (name, desc, ctl) => `<div class="set-row"><div class="set-lb"><b>${name}</b>${desc ? `<small>${desc}</small>` : ''}</div><div class="set-ctl">${ctl}</div></div>`;
+  // 一行只留名字，说明放悬停提示（2026-12-05 用户要精简：去掉说明小标题）
+  const row = (name, desc, ctl) => `<div class="set-row"${desc ? ` title="${desc}"` : ''}><div class="set-lb"><b>${name}</b></div><div class="set-ctl">${ctl}</div></div>`;
   panel.innerHTML = `
     <section class="set-card"><div class="set-h">外观</div>
       ${row('主题', '配色和装饰图形；主题文件夹的“素材”里放了图会自动用上', '<select data-k="skin"><option value="default">默认</option></select>')}
@@ -99,22 +101,21 @@ export function initLook() {
       ${row('密度', '对话、列表里的上下间距', '<select data-k="density"><option value="compact">紧凑</option><option value="normal">标准</option><option value="comfy">宽松</option></select>')}
       ${row('语言', '界面文字的语言；英文时 Agent 默认也用英文回答', '<select data-k="lang"><option value="zh">中文</option><option value="en">English</option></select>')}
       ${row('深浅', '', '<select data-k="mode"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select>')}
-    </section>
-    <section class="set-card"><div class="set-h">装饰</div>
-      ${row('装饰图形', '活动栏、侧栏、入口页上的小图形和动画', '<select data-k="deco"><option value="on">显示</option><option value="off">隐藏</option></select>')}
-      ${row('看板图', '侧栏下方和右边空白处的图', '<select data-k="mascot"><option value="on">显示</option><option value="off">隐藏</option></select>')}
+      ${row('装饰', '活动栏、侧栏、入口页上的小图形和动画', '<select data-k="deco"><option value="on">显示</option><option value="off">隐藏</option></select>')}
+      ${row('看板图', '侧栏下方和右边空白处的图。可以换成自己的图（会缩到 512 像素以内再保存）', '<select data-k="mascot"><option value="on">显示</option><option value="off">隐藏</option></select><label class="btn sm set-file">换图<input type="file" accept="image/*" data-file hidden></label>')}
       ${row('桌宠', '网页里：在页面里走动、点她聊天。桌面上：跳出网页站在 Windows 任务栏上（要用 IrisAI 桌面程序打开），网页里不再显示', '<select data-k="petMode"><option value="web">网页里</option><option value="desktop">桌面上</option></select>')}
-      ${row('换一张看板图', '会缩到 512 像素以内再保存', '<label class="btn sm set-file">选择图片<input type="file" accept="image/*" data-file hidden></label>')}
     </section>
-    <section class="set-card"><div class="set-h">Agent 自改</div>
-      ${row('启用自改进', '允许 Agent 修改规范，并在副本中改进自己的界面和流程；关闭后停止自改操作', '<span class="chip" data-se-enabled role="switch" tabindex="0">关</span>')}
+    <section class="set-card"><div class="set-h">自改</div>
+      ${row('启用', '允许 Agent 修改规范，并在副本中改进自己的界面和流程；关闭后停止自改操作', '<span class="chip" data-se-enabled role="switch" tabindex="0">关</span>')}
       ${row('高权限', '开启自改进后可用：允许修改副本中的所有内容，包括自改机制、提示词、密钥配置、登录和权限检查；通过检查后自动应用并备份，可撤回', '<span class="chip" data-se-full role="switch" tabindex="0">关</span>')}
     </section>
     ${MODELS_CARD}
+    ${EXTAPI_CARD}
     ${STORAGE_CARD}
-    <div class="set-foot"><button type="button" class="btn cust-reset">外观和装饰恢复默认</button></div>`;
+    <div class="set-foot"><button type="button" class="btn cust-reset" title="外观和装饰恢复默认">恢复默认</button></div>`;
   initStorage(panel);
   initModels(panel);
+  initExtApi(panel);
   const se = panel.querySelector('[data-se-full]');
   const seEnabled = panel.querySelector('[data-se-enabled]');
   // 圆点开关模拟勾选框的 checked / disabled，下面原来的逻辑照用

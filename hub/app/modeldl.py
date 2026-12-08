@@ -38,7 +38,8 @@ PROGRAMS = {
         "cuda12": [f"llama-{LLAMA_TAG}-bin-win-cuda-12.4-x64.zip", "cudart-llama-bin-win-cuda-12.4-x64.zip"],
         "cpu": [f"llama-{LLAMA_TAG}-bin-win-cpu-x64.zip"]}},
     "llama-swap": {"repo": "mostlygeek/llama-swap", "tag": "v265", "assets": {"any": ["llama-swap_265_windows_amd64.zip"]}},
-    "ComfyUI": {"repo": "comfyanonymous/ComfyUI", "tag": "v0.37.0", "assets": {
+    "Seppia": {"repo": "sfumato-ai/seppia", "tag": "v0.5.0", "assets": {"any": ["seppia-windows-x86_64.zip"]}},
+    "ComfyUI": {"repo": "Comfy-Org/ComfyUI", "tag": "v0.46.0", "assets": {
         "cuda13": ["ComfyUI_windows_portable_nvidia.7z"], "cuda12": ["ComfyUI_windows_portable_nvidia_cu126.7z"]}},
 }
 
@@ -228,8 +229,37 @@ def fill_sizes(items):
 
 
 # ---------------------------------------------------------------- 程序
+def _has_seppia():
+    """检查 bin/seppia* 下是否已有 seppia.exe（兼容解压带一层版本号目录或直接含 bin/）。"""
+    b = os.path.join(ROOT, "bin")
+    if not os.path.isdir(b):
+        return False
+    for d in os.listdir(b):
+        if not d.lower().startswith("seppia"):
+            continue
+        base = os.path.join(b, d)
+        if not os.path.isdir(base):
+            continue
+        for rel in ("bin/seppia.exe", "seppia.exe"):
+            if os.path.isfile(os.path.join(base, rel)):
+                return True
+        for sub in os.listdir(base):
+            if os.path.isfile(os.path.join(base, sub, "bin", "seppia.exe")):
+                return True
+    return False
+
+
+def _uses_seppia(man, groups=None):
+    for e in man["models"].values():
+        if "run_qwen4_seppia" not in str(e.get("launcher") or ""):
+            continue
+        if groups is None or e.get("group") in groups or any((d.get("group") or e.get("group")) in groups for d in (e.get("download") or [])):
+            return True
+    return False
+
+
 def program_targets(man, variant=None):
-    """要装的程序：{名字: {dest, present, assets, needed}}。ComfyUI 只在清单里有 comfy 路径时才算。"""
+    """要装的程序：{名字: {dest, present, assets, needed}}。ComfyUI / Seppia 只在清单用到时才算。"""
     paths, out = man["paths"], {}
     variant = variant or cuda_variant()
     if paths.get("llama_server"):
@@ -237,6 +267,9 @@ def program_targets(man, variant=None):
     swap = [d for d in os.listdir(os.path.join(ROOT, "bin")) if d.startswith("llama-swap")] if os.path.isdir(os.path.join(ROOT, "bin")) else []
     out["llama-swap"] = {"dest": os.path.join(ROOT, "bin", "llama-swap"),
                          "present": any(os.path.isfile(os.path.join(ROOT, "bin", d, "llama-swap.exe")) for d in swap)}
+    if paths.get("seppia") or _uses_seppia(man):
+        out["Seppia"] = {"dest": os.path.dirname(os.path.dirname(paths["seppia"])) if paths.get("seppia") else os.path.join(ROOT, "bin", "seppia"),
+                         "present": (os.path.isfile(paths["seppia"]) if paths.get("seppia") else _has_seppia())}
     if paths.get("comfy"):
         out["ComfyUI"] = {"dest": os.path.dirname(paths["comfy"]), "present": os.path.isfile(os.path.join(paths["comfy"], "main.py"))}
     for k, v in out.items():
@@ -350,10 +383,13 @@ def run(man, groups, progress_path=PROGRESS, programs=True, variant=None):
     """下载这些组的缺的文件；programs=True 时先装缺的程序（要 ComfyUI 的组才装 ComfyUI）。返回失败的文件名列表。"""
     variant = variant or cuda_variant()
     items = [it for it in plan(man) if it["group"] in groups and not it["present"]]
+    items = list({os.path.normcase(it["final"]): it for it in items}.values())     # 几个组共用的文件（H3 的文本编码器）只下一次
     progs = {}
     if programs:
         need_comfy = any(it["comfy"] for it in plan(man) if it["group"] in groups)
-        progs = {k: v for k, v in program_targets(man, variant).items() if not v["present"] and (k != "ComfyUI" or need_comfy)}
+        need_seppia = _uses_seppia(man, groups)
+        progs = {k: v for k, v in program_targets(man, variant).items()
+                 if not v["present"] and (k != "ComfyUI" or need_comfy) and (k != "Seppia" or need_seppia)}
     # 先把大小都取到，算总量、查空间
     prog_files = []
     for k, v in progs.items():

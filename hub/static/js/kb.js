@@ -45,7 +45,7 @@ function libCard(l) {
         ${f.linked ? '' : `<button data-remove="${esc(f.path)}" title="移到 knowledge\\.回收站">移走</button>`}</div>`).join('') || '<div class="hint">还没有文件</div>'}
       <div class="row"><button class="btn sm" data-pick="${esc(l.id)}">选择文件</button>
         ${viewFile ? `<button class="btn sm" data-addview="${esc(l.id)}">添加右边打开的 ${esc(fname(viewFile))}</button>` : ''}
-        <span class="hint">也可以把文件拖到这个框里，或者直接放进文件夹</span></div></div>` : '';
+        </div></div>` : '';
   return `<div class="lib" data-lib="${esc(l.id)}">
     <div class="head" data-toggle-lib="${esc(l.id)}"><span>${open.has(l.id) ? '▾' : '▸'}</span><span class="nm">${esc(l.name)}</span>
       <span class="acts"><button data-desc="${esc(l.id)}">改说明</button></span><span class="ct">${l.files} 个文件 · ${l.chunks} 段</span></div>
@@ -60,7 +60,7 @@ function memLayer() {
     const body = open.has(id) ? `<div class="body">${m.recent.map(n => `<div class="kfile"><span class="nm" data-open="${esc(n.path)}" title="打开这条笔记，可以直接改">
         <small>${esc(n.time.slice(5))} · ${esc(n.kind)} · 重要度 ${n.imp}</small> ${esc(n.text)}</span></div>`).join('') || '<div class="hint">还没有记忆</div>'}
       <div class="row"><button class="btn sm primary" data-memory="${esc(m.persona)}">打开记忆页</button><button class="btn sm" data-open="${esc(m.dir + '\\笔记\\')}">打开笔记文件夹</button>
-        <span class="hint">最近 20 条。忘掉的在 _已淡忘 里（${m.gone} 条），移回 笔记 就能恢复</span></div></div>` : '';
+        <span class="hint" title="最近 20 条。忘掉的在 _已淡忘 里，移回 笔记 就能恢复">淡忘 ${m.gone} 条</span></div></div>` : '';
     return `<div class="lib"><div class="head" data-toggle-lib="${esc(id)}"><span>${open.has(id) ? '▾' : '▸'}</span><span class="nm">${esc(m.persona)}</span>
       <span class="ct">${m.notes} 条记忆${m.gone ? ` · ${m.gone} 条已淡忘` : ''}</span></div>${body}</div>`;
   }).join('');
@@ -75,10 +75,10 @@ function render() {
       ${hist[n.name] ? `<div class="norm-hist">${hist[n.name].map(h => `<div class="h"><b>${esc(h.stamp.replace(/(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)\d\d/, '$2-$3 $4:$5'))}</b>
         <span>${esc(h.who)}${h.created ? '新建' : '修改'}：${esc(h.reason || '没写原因')}</span>
         ${h.backup ? `<button class="btn sm" data-restore="${esc(n.name)}" data-stamp="${esc(h.stamp)}" title="恢复到这次修改之前的内容">撤回这次修改</button>` : ''}</div>`).join('') || '<span class="hint">还没有修改记录</span>'}</div>` : ''}</div>`).join('') ||
-    '<div class="hint">把规范文件（md、txt、docx……）放进 knowledge\\规范 文件夹，或拖到这里。</div>';
+    '<div class="hint" title="把规范文件（md、txt、docx……）放进 knowledge\\规范 文件夹，或拖到这里">还没有规范</div>';
   const layer = name => {
     const ls = info.libs.filter(l => l.layer === name);
-    return `<div class="layer"><div class="lh"><b>${name}层</b><span class="hint">${LAYER_NOTE[name]}</span><span class="sp"></span>
+    return `<div class="layer"><div class="lh" title="${LAYER_NOTE[name]}"><b>${name}层</b><span class="sp"></span>
       <button class="btn sm" data-newlib="${name}">新建子库</button></div>${ls.map(libCard).join('') || '<div class="hint">还没有子库</div>'}</div>`;
   };
   const stamp = s => s.replace(/(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)\d\d/, '$2-$3 $4:$5');
@@ -91,16 +91,16 @@ function render() {
       ${phist[p.name] ? `<div class="norm-hist">${phist[p.name].map(h => `<div class="h"><b>${esc(stamp(h.stamp))}</b>
         <span>${esc(h.who)}${h.created ? '新建' : '修改'}：${esc(h.reason || '没写原因')}</span>
         ${h.backup ? `<button class="btn sm" data-prestore="${esc(p.name)}" data-stamp="${esc(h.stamp)}" title="恢复到这次修改之前的内容">撤回这次修改</button>` : ''}</div>`).join('') || '<span class="hint">还没有修改记录</span>'}</div>` : ''}</div>`).join('') ||
-    '<div class="hint">还没有人格。新建一个会生成一张带提示的人格卡，在右边改好就能在对话里选。</div>';
+    '<div class="hint" title="新建一个会生成一张带提示的人格卡，在右边改好就能在对话里选">还没有人格</div>';
   // 系统提示词：点名字在右边打开、直接改；开头注释写着什么时候用
-  const sys = (info.sysprompts || []).map(p => `<div class="norm"><div class="main"><b data-open="${esc(p.path)}" style="cursor:pointer" title="在右边打开，可以直接编辑">${esc(p.name)}</b>
-      <span class="hint">${esc(p.when)}</span><span class="sp"></span>${p.custom ? '<span class="chip on" title="和默认内容不一样">已修改</span>' +
+  const sys = (info.sysprompts || []).map(p => `<div class="norm"><div class="main" title="${esc(p.when)}"><b data-open="${esc(p.path)}" style="cursor:pointer">${esc(p.name)}</b>
+      <span class="sp"></span>${p.custom ? '<span class="chip on" title="和默认内容不一样">已修改</span>' +
       `<button class="btn sm" data-sysreset="${esc(p.name)}">恢复默认</button>` : ''}</div></div>`).join('');
-  $('#kb-layers').innerHTML = `<div class="layer"><div class="lh"><b>系统提示词</b><span class="hint">每次发消息时发给模型的工作规则</span></div>${sys}</div>` +
-    `<div class="layer"><div class="lh"><b>人格层</b><span class="hint">在对话里（输入框旁的“人格”按钮）选一个，回答就用它的身份和语气</span><span class="sp"></span>
+  $('#kb-layers').innerHTML = `<div class="layer"><div class="lh" title="每次发消息时发给模型的工作规则"><b>系统提示词</b></div>${sys}</div>` +
+    `<div class="layer"><div class="lh" title="在对话里（输入框旁的“人格”按钮）选一个，回答就用它的身份和语气"><b>人格层</b><span class="sp"></span>
       <button class="btn sm" data-newpersona="1">新建人格</button></div>${personas}</div>` +
-    `<div class="layer"><div class="lh"><b>记忆层</b><span class="hint">开了人格的对话里自动记下、自动想起；每个人格一份，笔记都是文本，可以直接改</span></div>${memLayer()}</div>` +
-    `<div class="layer" data-lib="规范"><div class="lh"><b>规范层</b><span class="hint">${LAYER_NOTE['规范']}</span></div>${norms}</div>` +
+    `<div class="layer"><div class="lh" title="开了人格的对话里自动记下、自动想起；每个人格一份，笔记都是文本，可以直接改"><b>记忆层</b></div>${memLayer()}</div>` +
+    `<div class="layer" data-lib="规范"><div class="lh" title="${LAYER_NOTE['规范']}"><b>规范层</b></div>${norms}</div>` +
     layer('知识') + layer('其他');
 }
 

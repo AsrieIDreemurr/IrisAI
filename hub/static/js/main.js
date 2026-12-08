@@ -13,6 +13,7 @@ import { initKb } from './kb.js';
 import { initKbPick } from './kbpick.js';
 import { initPersonaPick } from './personapick.js';
 import { initSelfEdit } from './selfedit.js';
+import { initLlmLog } from './llmlog.js';
 import { enhanceAll } from './ui.js';
 import { initWinFrame } from './winframe.js';
 import { initInkFrame } from './inkframe.js';
@@ -46,6 +47,7 @@ async function main() {
   await initKbPick();
   await initPersonaPick();
   initSelfEdit();
+  initLlmLog();
   enhanceAll();      // 所有下拉框换成统一的下拉菜单（原生 select 留着做数据来源）
   initWinFrame();   // 独立窗口里：顶栏当标题栏用（浏览器里不起作用）
   initInkFrame();   // 主题要手画墨线框时（--ink-sel）给部件画框
@@ -86,7 +88,7 @@ async function main() {
     if (!$('#mod-' + m)) m = 'chat';
     undockTool(m);       // 这个页面正在对话右侧开着：收回来，作为单独页面显示
     document.querySelectorAll('.work > .mod').forEach(x => { x.hidden = x.id !== 'mod-' + m; });
-    $('#work').classList.toggle('wide', m === 'set');   // 设置页用整个宽度，不要右边的查看器
+    $('#work').classList.toggle('wide', m === 'set' || m === 'log');   // 设置页、日志页用整个宽度，不要右边的查看器
     $('#work').classList.toggle('solo', m === 'img' || m === 'kb');   // 生图、知识库：右边没打开文件时收起，内容用整个宽度
     // 侧栏：对话、翻译、识字、生图要文件管理器；对话列表只有对话页要；知识库、设置整栏隐藏
     $('#app').classList.toggle('side-off', !['chat', 'tr', 'ocr', 'img'].includes(m));
@@ -110,7 +112,7 @@ async function main() {
   const sb = settings.config.sandbox;
   const focusFor = m => ({
     chat: project ? { name: project.show.replace(/^沙箱\\项目\\/, '项目：'), path: project.path }
-                  : { hint: '这个对话还没有项目文件夹，发第一条消息后自动建在 沙箱\\项目 里。点右上角“全部”看整个沙箱。' },
+                  : { hint: '还没有项目文件夹', tip: '发第一条消息后自动建在 沙箱\\项目 里。点右上角“全部”看整个沙箱' },
     tr: { name: '翻译输出', path: sb + '\\翻译' }, ocr: { name: '识字的截图', path: sb + '\\识字' },
     img: imgMode === 'video' ? { name: '视频', path: sb + '\\视频' } : { name: '图片', path: sb + '\\图片' }, kb: { name: '知识库', path: sb.replace(/\\sandbox$/i, '\\knowledge') },
   }[m] || null);

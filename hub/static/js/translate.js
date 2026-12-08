@@ -57,8 +57,7 @@ function render() {
   const out = $('#tr-out');
   if (!job && !state.lines.length && !state.file && !state.error) {   // 一段都没译出来就出错时也要显示错误（以前回到空白说明，看不出失败了）
     out.innerHTML = `<div class="empty"><span class="flower deco-only"></span>
-      <div>日文默认用 Sakura，其他语言用 Hy-MT2，中文默认译成英文。</div>
-      <div class="hint">右边打开 txt、md、srt、vtt、ass、docx、epub 文件时，可以整个文件翻译，译文另存为“原名.zh.扩展名”。</div></div>`;
+      <div title="日文默认用 Sakura，其他语言用 Hy-MT2，中文默认译成英文。右边打开 txt、md、srt、vtt、ass、docx、epub 文件时，可以整个文件翻译，译文另存为“原名.zh.扩展名”。">翻译</div></div>`;
     return;
   }
   const bi = $('#tr-bi').classList.contains('on');

@@ -105,17 +105,14 @@ def main():
         log("旧 Hub 未完全退出，取消启动新实例")
         return 1
     out_path, err_path = os.path.join(ROOT, "logs", "hub.out.log"), os.path.join(ROOT, "logs", "hub.log")
-    out = open(out_path, "a", encoding="utf-8")
-    err = open(err_path, "a", encoding="utf-8")
-    # 无窗口 + 脱离 + 新进程组 + 脱离作业对象：从命令行工具里运行这个脚本时，新服务不会随那条命令结束而被一起关掉
-    flags = 0x08000000 | 0x00000008 | 0x00000200
-    try:
-        subprocess.Popen([PY, SERVER], cwd=ROOT, stdout=out, stderr=err, creationflags=flags | 0x01000000)
-    except OSError:          # 所在的作业对象不允许脱离（例如 Claude 桌面版里跑的命令）：让 WMI 替我们启动
-        out.close(); err.close()
-        if not spawn_outside_job(out_path, err_path):
-            log("WMI 启动失败，退回普通方式（这个命令的会话结束时新服务可能被一起关掉）")
-            with open(out_path, "a", encoding="utf-8") as out, open(err_path, "a", encoding="utf-8") as err:
+    # 优先让 WMI 启动（父进程为 WmiPrvSE，彻底脱离当前终端/工具的作业对象，避免会话结束时被连带回收）
+    if not spawn_outside_job(out_path, err_path):
+        flags = 0x08000000 | 0x00000008 | 0x00000200
+        with open(out_path, "a", encoding="utf-8") as out, open(err_path, "a", encoding="utf-8") as err:
+            try:
+                subprocess.Popen([PY, SERVER], cwd=ROOT, stdout=out, stderr=err, creationflags=flags | 0x01000000)
+            except OSError:
+                log("WMI 与脱离作业启动均失败，退回普通方式")
                 subprocess.Popen([PY, SERVER], cwd=ROOT, stdout=out, stderr=err, creationflags=flags)
     for _ in range(30):
         time.sleep(1)

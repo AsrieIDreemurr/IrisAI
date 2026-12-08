@@ -13,7 +13,8 @@ addEventListener('unhandledrejection', e => { if (e.reason?.netDown) e.preventDe
 export async function api(path, opts = {}) {
   const { quiet, ...rest } = opts;
   const init = { headers: {}, ...rest };
-  if (opts.body && typeof opts.body !== 'string') { init.body = JSON.stringify(opts.body); init.headers['Content-Type'] = 'application/json'; }
+  // 文件（Blob）原样发，其他对象转成 JSON
+  if (opts.body && typeof opts.body !== 'string' && !(opts.body instanceof Blob)) { init.body = JSON.stringify(opts.body); init.headers['Content-Type'] = 'application/json'; }
   let r;
   try { r = await fetch(path, init); }
   catch (e) { if (e?.name === 'AbortError') throw e; throw netDown(quiet); }

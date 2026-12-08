@@ -43,7 +43,10 @@ else:
 M = MODELS["models"]
 ROLES = MODELS["roles"]
 CFG["models"] = ROLES
-CFG["chat_models"] = [{"id": k, "name": e["name"], "note": e["menu"] if e["menu"] is not True else ""}
+CFG["chat_models"] = [{"id": k, "name": e["name"], "note": e["menu"] if e["menu"] is not True else "",
+                       "vision": bool(e.get("vision")),
+                       "ctx": e.get("ctx") or (e.get("llama") or {}).get("ctx"),
+                       "agent_ctx": e.get("agent_ctx")}
                       for k, e in M.items() if e.get("menu")]
 CFG["gpu_ttl_seconds"] = MODELS["scheduler"]["idle_unload"]
 

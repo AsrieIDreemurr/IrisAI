@@ -10,7 +10,7 @@ let card, body, data = null, loading = false, open = new Set(['tests']);
 
 export const STORAGE_CARD = `<section class="set-card st-card" id="st-card">
     <div class="set-h st-h">存储<span class="sp"></span><button type="button" class="btn sm" data-st="refresh" hidden>重新统计</button></div>
-    <div class="st-body"><div class="hint st-wait">滚到这里时统计……</div></div></section>`;
+    <div class="st-body"><div class="hint st-wait">统计中……</div></div></section>`;
 
 export function initStorage(root) {
   card = root.querySelector('#st-card'); body = card.querySelector('.st-body');
@@ -49,8 +49,7 @@ function render() {
         <span class="num">${size(i.bytes)}</span>
         ${c.deletable && i.bytes ? `<button type="button" class="st-del" data-st="del" data-cat="${c.id}" data-path="${esc(i.path)}" title="彻底删除，不能恢复">删除</button>` : ''}</li>`).join('');
     return `<details class="st-cat" data-cat="${c.id}"${open.has(c.id) ? ' open' : ''}>
-        <summary><b>${esc(c.name)}</b><span class="num">${size(c.bytes)}</span>${btn}</summary>
-        <div class="st-desc">${esc(c.desc)}</div>
+        <summary title="${esc(c.desc)}"><b>${esc(c.name)}</b><span class="num">${size(c.bytes)}</span>${btn}</summary>
         ${c.items.length ? `<ul>${rows}</ul>` : '<div class="st-desc">（空）</div>'}</details>`;
   }).join('');
   body.innerHTML = `<div class="st-disks">${disks}</div>${cats}`;

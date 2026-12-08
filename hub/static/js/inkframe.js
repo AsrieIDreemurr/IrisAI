@@ -41,6 +41,9 @@ function band(w, h, lw, jit, R) {
 // 所以主题要把这些部件的 CSS 边框设成和墨线差不多宽的透明边框（border: calc(var(--ink-w) * 1px) solid transparent），
 // 内容就不会被墨线压住（2026-11-08 用户反馈：框太靠里、挡东西）。
 function draw(el) {
+  // 除了框什么都没有的部件不画（识字页空着的回答区 2026-12-05：框插进去它就不算 :empty，隐藏规则失效，露出一个空黑框）
+  const filled = [...el.childNodes].some(n => n.nodeType === 1 ? !n.classList.contains('ink-frame') : n.nodeType === 3 && n.textContent.trim());
+  if (!filled) { el.querySelector(':scope > svg.ink-frame')?.remove(); return; }
   const cs = getComputedStyle(el);
   const bl = parseFloat(cs.borderLeftWidth) || 0, br = parseFloat(cs.borderRightWidth) || 0, bt = parseFloat(cs.borderTopWidth) || 0, bb = parseFloat(cs.borderBottomWidth) || 0;
   const w = el.clientWidth + bl + br, h = el.clientHeight + bt + bb;
