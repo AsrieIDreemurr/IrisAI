@@ -173,6 +173,38 @@ SCHEMAS = [
 
 
 SELF_EDIT_TOOLS = {"update_norm", "self_edit_start", "self_edit_test", "self_edit_propose"}
+_SCHEMA_MAP = {s["function"]["name"]: s["function"]["parameters"] for s in SCHEMAS}
+
+
+def validate_args(name, args):
+    """校验模型传入的工具参数是否为合法对象且满足 schema 的必填项与基础类型。出错返回中文提示，合法返回 None。"""
+    if not isinstance(args, dict):
+        return f"工具 {name} 的参数必须是 JSON 对象（键值对），不能是 {type(args).__name__}。"
+    spec = _SCHEMA_MAP.get(name)
+    if not spec:
+        return None
+    props = spec.get("properties") or {}
+    for req in spec.get("required") or []:
+        if req not in args or args[req] is None:
+            return f"工具 {name} 缺少必填参数 `{req}`。"
+    for k, v in args.items():
+        if v is None or k not in props:
+            continue
+        ps = props[k]
+        t = ps.get("type")
+        if t == "string" and not isinstance(v, str):
+            return f"工具 {name} 的参数 `{k}` 应为字符串，收到 {type(v).__name__}。"
+        if t == "integer" and (not isinstance(v, int) or isinstance(v, bool)):
+            return f"工具 {name} 的参数 `{k}` 应为整数，收到 {type(v).__name__}。"
+        if t == "boolean" and not isinstance(v, bool):
+            return f"工具 {name} 的参数 `{k}` 应为布尔值，收到 {type(v).__name__}。"
+        if t == "array" and not isinstance(v, list):
+            return f"工具 {name} 的参数 `{k}` 应为数组，收到 {type(v).__name__}。"
+        if t == "object" and not isinstance(v, dict):
+            return f"工具 {name} 的参数 `{k}` 应为对象，收到 {type(v).__name__}。"
+        if "enum" in ps and v not in ps["enum"]:
+            return f"工具 {name} 的参数 `{k}` 值不在允许范围内（允许：{' / '.join(map(str, ps['enum']))}）。"
+    return None
 
 
 def available_schemas():
@@ -773,8 +805,25 @@ async def t_run_python(a, ctx):
             f.write(code)
         cwd, keep = base(), False
     args = [str(x) for x in (a.get("args") or [])][:20]
+    from . import selfedit
+    from .config import DATA_DIR, KEY_PATH, ROOT as PROJ_ROOT, load_settings
+    full = selfedit.full_mode()
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
-    proc = await asyncio.create_subprocess_exec(_python(), path, *args, cwd=cwd, env=env,
+    if full:
+        cmd = [_python(), path, *args]
+    else:
+        tmp_dir = os.path.join(RUN_DIR, ".tmp")
+        os.makedirs(tmp_dir, exist_ok=True)
+        for k in ("LLAMA_SWAP_KEY", "HF_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "HUB_TEST_PASSWORD"):
+            env.pop(k, None)
+        env.update({"TEMP": tmp_dir, "TMP": tmp_dir, "PYTHONDONTWRITEBYTECODE": "1"})
+        rw_dirs = [SANDBOX, tmp_dir] + [d["path"] for d in load_settings().get("allowed_dirs") or []
+                                        if d.get("mode") == "rw" and d.get("path")]
+        blocked = [KEY_PATH, os.path.join(PROJ_ROOT, "config", "hf_token.txt"), os.path.join(DATA_DIR, "api_clients.json")]
+        env["IRIS_PY_GUARD"] = json.dumps({"writable": rw_dirs, "blocked": blocked}, ensure_ascii=False)
+        runner = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_py_sandbox.py")
+        cmd = [_python(), runner, path, *args]
+    proc = await asyncio.create_subprocess_exec(*cmd, cwd=cwd, env=env,
                                                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
     try:
         from . import processes

@@ -576,7 +576,8 @@ def recall_block(items, core):
         if n["id"] in seen:
             continue
         seen.add(n["id"])
-        s = f"  - [{n['time'][:10]}] {n['text']}" + (f"（原话：「{n['quote'][:80]}」）" if n.get("quote") else "")
+        kind = n.get("kind") or "经历"
+        s = f"  - [记忆·{kind}·{n['time'][:10]}] {n['text']}" + (f"（原话：「{n['quote'][:80]}」）" if n.get("quote") else "")
         if used + len(s) > RECALL_CHARS:
             break
         lines.append(s)

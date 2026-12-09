@@ -45,9 +45,7 @@ __pycache__/
 /themes/*
 !/themes/README.md
 
-# 文档只放给使用者看的
+# 文档只放给使用者看的（README 中的截图）
 !/docs/
 /docs/*
-!/docs/安装说明.md
-# README 里的截图
 !/docs/images/

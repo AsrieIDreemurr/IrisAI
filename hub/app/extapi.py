@@ -303,8 +303,6 @@ async def _lines(req, src="API"):
                         delta = ch.get("delta") or {}
                         content.append(delta.get("content") or "")
                         reasoning.append(delta.get("reasoning_content") or "")
-                        llmlog.delta(rec, "content", delta.get("content"))       # 日志页实时显示
-                        llmlog.delta(rec, "think", delta.get("reasoning_content"))
                         for tc in delta.get("tool_calls") or []:
                             slot = calls.setdefault(tc.get("index", 0), {"type": "function", "function": {"name": "", "arguments": ""}})
                             fn = tc.get("function") or {}

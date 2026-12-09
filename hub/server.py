@@ -47,9 +47,32 @@ def authed(req: Request):
     return auth.startswith("Bearer ") and hmac.compare_digest(auth[7:], API_KEY)
 
 
+_MAINT = {"on": False, "reason": "", "until": 0.0}
+
+
+def _in_maint():
+    if _MAINT["on"] and time.time() >= _MAINT["until"]:
+        _MAINT.update(on=False, reason="", until=0.0)
+    return _MAINT["on"]
+
+
+def _is_new_work_req(method, path):
+    if method != "POST":
+        return False
+    if path in ("/v1/chat/completions", "/v1/images/generations", "/v1/images/edits", "/v1/videos",
+                "/api/img/jobs", "/api/img/director", "/api/tr/jobs", "/api/ocr", "/api/ocr/ask"):
+        return True
+    return path.startswith("/api/convs/") and path.endswith("/send")
+
+
 @app.middleware("http")
 async def guard(req: Request, call_next):
     p = req.url.path
+    if _in_maint() and _is_new_work_req(req.method, p):
+        msg = _MAINT["reason"] or "服务正在准备重启，请几秒后重试"
+        if p.startswith("/v1/"):
+            return JSONResponse({"error": {"message": msg, "type": "service_unavailable"}}, status_code=503)
+        return JSONResponse({"detail": msg, "error": msg}, status_code=503)
     if p != "/api/health" and not p.startswith(OPEN_PATHS) and not authed(req):
         if p.startswith("/api/"):
             return JSONResponse({"error": "需要登录"}, status_code=401)
@@ -544,18 +567,19 @@ def _lan_ip():
         return None
 
 
-# ---------------------------------------------------------------- 模型调用日志（2026-12-05，app/llmlog.py）
+# ---------------------------------------------------------------- 模型调用日志（2026-12-05，2026-12-09 重构）
 @app.get("/api/llmlog")
-async def llmlog_list(limit: int = 200, src: str = "", q: str = "", before: int = 0):
-    """最近的模型调用（新的在前）：{items: [{id, t, src, model, status, ms, in, out, prompt_tokens, out_tokens, cache_n, think_chars}], sources, enabled, total}。"""
-    return llmlog.listing(max(1, min(limit, 400)), src or None, q.strip() or None, before or None)
+async def llmlog_list(limit: int = 100, src: str = "", model: str = "", status: str = "", q: str = "", before: int = 0, day: str = ""):
+    """模型调用列表（新在前）：支持按日期、来源、模型、状态、关键词筛选与 before 分页，同时返回汇总 stats 与 7 天日期列表。"""
+    return await asyncio.to_thread(
+        llmlog.listing, max(1, min(limit, 400)),
+        src or None, model or None, status or None, q.strip() or None, before or None, day or None,
+    )
 
 
 @app.get("/api/llmlog/events")
 async def llmlog_events(req: Request):
-    """日志页实时订阅（SSE）：start {item}、delta {id, kind: content|think, text}、done {item}、deleted {ids}、cleared。每 15 秒一条心跳。"""
-    # 注意（2026-12-05 实测）：正式服务上，请求头不是 Accept: text/event-stream 时（curl、httpx 默认 */*），
-    # 数据会被压在程序之外、迟迟收不到；浏览器的 EventSource 带这个头，连上 5 毫秒。自己写脚本测时要带上这个头。
+    """日志页轻量事件订阅（SSE）：仅推 start / done / deleted / cleared，不再逐 token 推流式输出。每 15 秒一条心跳。"""
     q = llmlog.subscribe()
 
     async def gen():
@@ -575,24 +599,42 @@ async def llmlog_events(req: Request):
     return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
+@app.get("/api/llmlog/export")
+async def llmlog_export(rid: int = 0, src: str = "", model: str = "", status: str = "", q: str = "", day: str = ""):
+    """导出单条记录（.json）或当前筛选结果（.jsonl）。"""
+    if rid:
+        r = await asyncio.to_thread(llmlog.get, rid, day or None)
+        if not r:
+            raise HTTPException(404, "这条记录不在了")
+        body = json.dumps(r, ensure_ascii=False, indent=2)
+        return Response(body, media_type="application/json; charset=utf-8",
+                        headers={"Content-Disposition": f'attachment; filename="llmlog-{rid}.json"'})
+    rows = await asyncio.to_thread(llmlog.export_records, src or None, model or None, status or None, q.strip() or None, day or None)
+    body = "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + ("\n" if rows else "")
+    tag = day if day and llmlog.DAY_RE.match(day) else "recent"
+    return Response(body, media_type="application/x-ndjson; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="llmlog-{tag}.jsonl"'})
+
+
 @app.get("/api/llmlog/{rid}")
-async def llmlog_get(rid: int):
-    """一次调用的全部内容：req {messages, tools（名字）, params}、res {content, reasoning, tool_calls, finish}、usage、timings、error。"""
-    r = llmlog.get(rid)
+async def llmlog_get(rid: int, day: str = ""):
+    """一次调用的全部内容（支持查找 7 天历史文件）：req / res / usage / timings / error。"""
+    r = await asyncio.to_thread(llmlog.get, rid, day or None)
     if not r:
-        raise HTTPException(404, "这条记录不在了（只保留最近 400 条）")
+        raise HTTPException(404, "这条记录不在了")
     return r
 
 
 @app.delete("/api/llmlog")
-async def llmlog_clear(src: str = "", q: str = ""):
-    """按日志页的筛选删（来源、搜索词）；都不给就全部清空。返回 {deleted}。"""
-    return {"deleted": llmlog.delete_matching(src or None, q.strip() or None)}
+async def llmlog_clear(src: str = "", model: str = "", status: str = "", q: str = "", day: str = ""):
+    """按日志页筛选删除（日期、来源、模型、状态、搜索词）；全空时清空全部日志。"""
+    n = await asyncio.to_thread(llmlog.delete_matching, src or None, model or None, status or None, q.strip() or None, day or None)
+    return {"deleted": n}
 
 
 @app.delete("/api/llmlog/{rid}")
-async def llmlog_delete(rid: int):
-    return {"deleted": llmlog.delete([rid])}
+async def llmlog_delete(rid: int, day: str = ""):
+    return {"deleted": await asyncio.to_thread(llmlog.delete, [rid], day or None)}
 
 
 @app.get("/api/extapi")
@@ -1728,12 +1770,23 @@ async def se_revert(eid: str, req: Request):
 
 
 # ---------------------------------------------------------------- 通用后台任务（生图等）
+@app.get("/api/jobs/{jid}")
+async def job_info(jid: str):
+    info = jobs.summary(jid)
+    if not info:
+        raise HTTPException(404, "任务不存在")
+    return info
+
+
 @app.get("/api/jobs/{jid}/events")
 async def job_events(jid: str, req: Request, start: int = 0):
     job = jobs.JOBS.get(jid)
-    if not job:
-        raise HTTPException(404, "任务不存在（服务重启过）")
-    return StreamingResponse(jobs.sse(job, jobs.cursor(req, start)), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
+    if job:
+        return StreamingResponse(jobs.sse(job, jobs.cursor(req, start)), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
+    rec = jobs.get_saved(jid)
+    if rec:
+        return StreamingResponse(jobs.sse_saved(rec, jobs.cursor(req, start)), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
+    raise HTTPException(404, "任务不存在")
 
 
 @app.post("/api/jobs/{jid}/stop")
@@ -1764,6 +1817,7 @@ async def img_info():
             "video_base": {k: {"secs": 5, "steps": m["steps"], "shift_video": m.get("shift", (12.0, 3.0))[0],
                                "shift_audio": m.get("shift", (12.0, 3.0))[1]} for k, m in image.VIDEO_MODELS.items()},
             "tune": image.load_tune(),
+            "style_ref_ok": image.style_ref_available(),
             "image_defaults": {k: {"steps": m["steps"], "cfg": m["cfg"]} for k, m in image.MODELS.items()}}
 
 
@@ -1843,9 +1897,7 @@ async def img_presets(req: Request):
 async def img_tags(req: Request):
     body = await req.json()
     try:
-        await image.check_prompt(body.get("text") or "")
         tags = await image.to_tags(body.get("text") or "", image.MODELS.get(body.get("model"), {}).get("kind", "sdxl"))
-        await image.check_prompt(tags)
     except ValueError as e:
         raise HTTPException(400, str(e))
     return {"tags": tags}
@@ -1861,6 +1913,9 @@ async def img_start(req: Request):
             raise HTTPException(400, "写一句要怎么改")
     elif not (body.get("prompt") or "").strip():
         raise HTTPException(400, "提示词是空的")
+    if body.get("kind") in (None, "t2i") and isinstance(body.get("style_ref"), dict):
+        if body["style_ref"].get("path") or body["style_ref"].get("image"):
+            data, _ = _image(body["style_ref"])
     if body.get("kind") == "video":
         if body.get("refs"):                                # 多张图：[{path 或 image, role: first / last / ref}]，顺序就是 <图N>
             refs = body["refs"]
@@ -1983,13 +2038,31 @@ async def storage_delete(req: Request):
         raise HTTPException(400, str(e))
 
 
-@app.get("/api/activity")
-async def activity_status():
+def _activity_snapshot():
     agent.prune_runs()
     tasks = [{"kind": "对话", "id": r.id, "label": r.conv} for r in agent.RUNS.values() if not r.done]
     tasks += [{"kind": j.kind, "id": j.id, "label": j.kind} for j in jobs.JOBS.values() if not j.done]
     tasks += list(activity.ACTIVE.values())
-    return {"idle": not tasks, "tasks": tasks}
+    return {"idle": not tasks, "tasks": tasks, "maintenance": _in_maint()}
+
+
+@app.get("/api/activity")
+async def activity_status():
+    return _activity_snapshot()
+
+
+@app.post("/api/maintenance")
+async def set_maintenance(req: Request):
+    """重启前开启维护态，拒绝新任务进入并等待现有活动归零；带自动超时保护，不会卡死服务。"""
+    body = await req.json() if await req.body() else {}
+    on = bool(body.get("enabled", True))
+    ttl = max(5, min(int(body.get("ttl") or 60), 300))
+    reason = str(body.get("reason") or "服务正在准备重启，请几秒后重试")[:200]
+    if on:
+        _MAINT.update(on=True, reason=reason, until=time.time() + ttl)
+    else:
+        _MAINT.update(on=False, reason="", until=0.0)
+    return _activity_snapshot()
 
 
 @app.get("/api/status")

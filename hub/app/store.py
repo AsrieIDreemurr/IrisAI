@@ -15,7 +15,20 @@ _lock = threading.Lock()
 def _conn():
     c = sqlite3.connect(_DB, check_same_thread=False)
     c.row_factory = sqlite3.Row
+    c.execute("PRAGMA journal_mode=WAL")
+    c.execute("PRAGMA synchronous=NORMAL")
     return c
+
+
+_MSG_CACHE = {}          # cid -> list[dict]，最多缓存 16 个活跃对话，写入时自动失效
+_MSG_CACHE_MAX = 16
+
+
+def _drop_cache(cid=None):
+    if cid is None:
+        _MSG_CACHE.clear()
+    else:
+        _MSG_CACHE.pop(cid, None)
 
 
 _db = _conn()
@@ -85,6 +98,7 @@ def delete_conv(cid):
         for t, col in (("msgs", "conv"), ("conv_state", "conv"), ("convs", "id")):
             _db.execute(f"DELETE FROM {t} WHERE {col}=?", (cid,))
         _db.commit()
+        _drop_cache(cid)
 
 
 def update_conv(cid, **kw):
@@ -102,6 +116,7 @@ def add_msg(cid, data, meta=None):
                           (cid, json.dumps(data, ensure_ascii=False), json.dumps(meta or {}, ensure_ascii=False), time.time()))
         _db.execute("UPDATE convs SET updated=? WHERE id=?", (time.time(), cid))
         _db.commit()
+        _drop_cache(cid)
         return cur.lastrowid
 
 
@@ -109,11 +124,20 @@ def update_meta(mid, meta):
     with _lock:
         _db.execute("UPDATE msgs SET meta=? WHERE id=?", (json.dumps(meta, ensure_ascii=False), mid))
         _db.commit()
+        _drop_cache()
 
 
 def get_msgs(cid):
-    rows = _db.execute("SELECT id, data, meta, created FROM msgs WHERE conv=? ORDER BY id", (cid,)).fetchall()
-    return [{"id": r["id"], **json.loads(r["data"]), "meta": json.loads(r["meta"] or "{}"), "created": r["created"]} for r in rows]
+    with _lock:
+        cached = _MSG_CACHE.get(cid)
+        if cached is not None:
+            return [dict(m) for m in cached]
+        rows = _db.execute("SELECT id, data, meta, created FROM msgs WHERE conv=? ORDER BY id", (cid,)).fetchall()
+        msgs = [{"id": r["id"], **json.loads(r["data"]), "meta": json.loads(r["meta"] or "{}"), "created": r["created"]} for r in rows]
+        if len(_MSG_CACHE) >= _MSG_CACHE_MAX:
+            _MSG_CACHE.pop(next(iter(_MSG_CACHE)), None)
+        _MSG_CACHE[cid] = msgs
+        return [dict(m) for m in msgs]
 
 
 def relocate_paths(src, dst, current=None):

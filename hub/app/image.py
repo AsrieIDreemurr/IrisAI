@@ -1,4 +1,4 @@
-"""图像：ComfyUI 工作流（文生图、改图、放大、视频）、中文描述转标签、画风预设、提示词检查。
+"""图像：ComfyUI 工作流（文生图、改图、放大、视频）、中文描述转标签、画风预设。
 网页的生图模块和 Agent 的 generate_image 工具共用。ComfyUI 由调度器按需启动（/comfyui/ 转发）。
 """
 import asyncio
@@ -26,7 +26,7 @@ SDXL_NEG = ("worst quality, old, early, low quality, lowres, signature, username
             "extra digits, fewer digits, bad anatomy, jpeg artifacts, watermark, text")
 ANIMA_NEG = "worst quality, low quality, score_1, score_2, score_3, blurry, jpeg artifacts, sepia"
 MODELS = {
-    "noobai": {"name": "NoobAI-XL Vpred 1.0", "kind": "sdxl", "file": "NoobAI-XL-Vpred-v1.0.safetensors",
+    "noobai": {"name": "NoobAI-XL Vpred 1.0", "kind": "sdxl", "file": "NoobAI-XL-Vpred-v1.0.safetensors", "ztsnr": True,
                "steps": 28, "cfg": 4.5, "sampler": "euler", "scheduler": "normal",
                "quality": "masterpiece, best quality, newest, absurdres, highres, ", "neg": SDXL_NEG, "artist": "artist:{}"},
     "anima29": {"name": "Anima 2.9B（暗场景备选）", "kind": "anima", "file": "Anima-2.9B-preview-v1_int8_convrot.safetensors",
@@ -44,6 +44,8 @@ H3IMG_TE, H3IMG_VAE = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors", "minimax_h
 QWEN_TE, QWEN_VAE = "qwen3vl_8b_int8_convrot.safetensors", "qwen_image_2.1_vae_bf16.safetensors"
 SIZES = {"square": (1024, 1024), "portrait": (832, 1216), "landscape": (1216, 832), "tall": (768, 1344), "wide": (1344, 768)}
 UPSCALER = "RealESRGAN_x4plus_anime_6B.pth"
+IPA_CLIP = "CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors"
+IPA_NOOB = "ip_adapter_Noobtest_800000.bin"
 COMFY_MODELS = os.path.join(COMFY_DIR, "models")      # hub.json 的 comfy_dir
 
 # 视频：MiniMax H3（11-22 盲测胜出；自带声音）。两个模型共用文本编码器和两个 VAE。
@@ -53,14 +55,14 @@ H3_SHARED = [("text_encoders", "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"), 
              ("vae", "minimax_h3_audio_vae_fp32.safetensors")]
 H3_TURBO = "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors"
 VIDEO_MODELS = {
-    "h3": {"name": "H3", "unet": H3_UNET, "arch": "h3", "steps": 20, "secs": 266, "shift": (12.0, 3.0)},
+    "h3": {"name": "H3", "unet": H3_UNET, "arch": "h3", "steps": 20, "secs": 155, "shift": (12.0, 3.0)},
     "fasth3": {"name": "FastH3", "unet": "fastvideo_fasth3_8step_v2_pruned_int8_convrot.safetensors",
-               "arch": "h3", "steps": 8, "fast": True, "secs": 90, "shift": (10.0, 3.0)},
+               "arch": "h3", "steps": 8, "fast": True, "secs": 80, "shift": (10.0, 3.0)},
 }
 LEGACY_VIDEO = {"h3turbo": ("h3", H3_TURBO)}         # 11-22 的“H3 加速”= H3 + 加速 LoRA（历史记录和旧请求还会用这个名字）
 # 已知的 LoRA：选了它，默认步数跟着改（用户在步数里填了数就按填的）
 # shift：(画面, 声音)，训练时用的值（官方规格表：Turbo 8 步 v1.0 是 12 / 3，768p 版是 6 / 3）
-KNOWN_LORAS = {H3_TURBO: {"title": "H3 加速", "steps": 6, "secs": 105, "shift": (12.0, 3.0)}}
+KNOWN_LORAS = {H3_TURBO: {"title": "H3 加速", "steps": 6, "secs": 65, "shift": (12.0, 3.0)}}
 TUNE_PATH = os.path.join(DATA_DIR, "image_tune.json")
 # 用户在滑块上“设为默认”的值（2026-11-22）：
 #   model：{模型 id: {secs, steps, shift_video, shift_audio, cfg}}（图片、视频模型都在这里，各用各的字段）
@@ -106,7 +108,7 @@ VIDEO_EXT = {".mp4", ".webm", ".mov", ".mkv"}
 
 def model_dirs():
     """ComfyUI 找模型的文件夹：自己的 models，加上 extra_model_paths.yaml 里的（例如 F 盘）。返回 {类别: [文件夹...]}。"""
-    out = {cat: [os.path.join(COMFY_MODELS, cat)] for cat in ("checkpoints", "diffusion_models", "text_encoders", "vae", "loras")}
+    out = {cat: [os.path.join(COMFY_MODELS, cat)] for cat in ("checkpoints", "diffusion_models", "text_encoders", "vae", "loras", "clip_vision", "ipadapter")}
     try:
         import yaml
         extra = yaml.safe_load(open(os.path.join(COMFY_DIR, "extra_model_paths.yaml"), encoding="utf-8")) or {}
@@ -124,6 +126,11 @@ def model_dirs():
 
 def has_model(cat, name, dirs=None):
     return any(os.path.exists(os.path.join(d, name)) for d in (dirs or model_dirs()).get(cat, []))
+
+
+def style_ref_available(dirs=None):
+    d = dirs or model_dirs()
+    return has_model("clip_vision", IPA_CLIP, d) and has_model("ipadapter", IPA_NOOB, d)
 
 
 def video_available():
@@ -166,7 +173,7 @@ def _ckpt_info(path):
     arch = ("sdxl" if any(k.startswith("conditioner.embedders.1.") for k in keys) else
             "sd15" if any(k.startswith("cond_stage_model.") for k in keys) else "")
     pred = str(meta.get("modelspec.prediction_type", "")).lower()
-    info = {"arch": arch, "vpred": "v_pred" in head or pred.startswith("v")}
+    info = {"arch": arch, "vpred": "v_pred" in head or pred.startswith("v"), "ztsnr": "ztsnr" in head}
     _ckpt_cache[path] = (st.st_mtime, st.st_size, info)
     return info
 
@@ -190,7 +197,7 @@ def refresh_user_models():
                     skipped.append((rel, "SD1.5 底模不支持" if info and info["arch"] == "sd15" else "认不出是哪种模型"))
                     continue
                 v = info["vpred"]
-                found["ck:" + rel] = {"name": os.path.splitext(fn)[0], "kind": "sdxl", "file": rel, "vpred": v, "user": True,
+                found["ck:" + rel] = {"name": os.path.splitext(fn)[0], "kind": "sdxl", "file": rel, "vpred": v, "ztsnr": info.get("ztsnr", False), "user": True,
                                       "steps": 28, "cfg": 4.5 if v else 5.5, "sampler": "euler" if v else "euler_ancestral",
                                       "scheduler": "normal", "quality": "masterpiece, best quality, ", "neg": SDXL_NEG, "artist": "{}"}
     for k in [k for k in MODELS if k not in BUILTIN and k not in found]:
@@ -381,23 +388,11 @@ def available():
     return out
 
 
-# ---------------------------------------------------------------- 提示词检查
-
-
-async def check_edit(data, instruction):
-    pass
-
-
-async def check_prompt(text):
-    pass
-
-
 # ---------------------------------------------------------------- 中文描述转标签
 TAG_SYS = """把用户对画面的描述改写成二次元生图模型的提示词。
 - 输出英文 Danbooru 标签，小写，逗号分隔，按“人数（1girl、2girls、1boy）, 角色, 作品, 画面内容, 动作, 服装, 场景, 光影, 构图”的顺序。
 - 只写描述里有的内容，可以补足画面需要的常见标签（例如 solo、looking at viewer、upper body），不要加画质词。
 - 用户写的英文标签、画师名原样保留。
-- 不要加任何性相关、裸露相关的标签，除非描述里明确要求，而且描述里的人物都是成年人。
 - 只输出提示词本身，不要解释。"""
 
 
@@ -437,13 +432,20 @@ async def _pe_templates():
     return out
 
 
-async def h3_enhance(text):
+async def h3_enhance(text, model=None):
     """用官方模板把用户的描述扩写成详细的英文描述。出任何问题都退回原文（不影响出图）。"""
     try:
         t = await _pe_templates()
+        m = model or await _fast_or_hot_gpu(own=0)
         msgs = [{"role": "system", "content": t["system_prompt.txt"]}, {"role": "user", "content": t["task_prompt.txt"].format(text)}]
-        out, _ = await asyncio.wait_for(llm.complete(CFG["models"]["fast"], msgs, max_tokens=1500, temperature=0.7, top_p=0.95,
-                                                     response_format={"type": "json_schema", "json_schema": {"name": "caption", "schema": PE_SCHEMA}}), 240)
+        rf = {"type": "json_schema", "json_schema": {"name": "caption", "schema": PE_SCHEMA}}
+        try:
+            out, _ = await asyncio.wait_for(llm.complete(m, msgs, max_tokens=1500, temperature=0.7, top_p=0.95,
+                                                         response_format=rf, **NO_THINK), 240)
+        except Exception:
+            if m == CFG["models"]["fast"]:
+                raise
+            out, _ = await asyncio.wait_for(llm.complete(m, msgs, max_tokens=1500, temperature=0.7, top_p=0.95, **NO_THINK), 240)
         cap = json.loads(out[out.find("{"):out.rfind("}") + 1]).get("expanded_caption", "").strip()
         return cap if len(cap) > len(text) / 2 else text
     except Exception as e:
@@ -837,6 +839,18 @@ def gpu_clash(mid, own=0):
     return M.get(mid, {}).get("device") != "cpu" and sum(1 for j in list(JOBS.values()) if j.kind == "image" and not j.done) > own
 
 
+async def _fast_or_hot_gpu(own=0):
+    """默认走 CPU 常驻小模型；若 ComfyUI 尚未占显卡且显卡上已有对话模型在跑，则借用该热显卡模型（1–3 秒 vs CPU 9B 8–30 秒），不增加换模。"""
+    fast = CFG["models"]["fast"]
+    if M.get(fast, {}).get("device") != "cpu":
+        return fast
+    ids = await llm.running_ids(fresh=True) or set()
+    if ROLES.get("image", "comfyui_auto") in ids:
+        return fast
+    hot = next((w["id"] for w in writers() if w["gpu"] and w["id"] in ids and not gpu_clash(w["id"], own=own)), None)
+    return hot or fast
+
+
 DIRECTOR_SYS = """你是短视频导演，和用户一起打磨一段 MiniMax H3 视频的分镜脚本。H3 一次生成一段带声音的视频：画面、人物台词、环境声和配乐都由它生成。
 用户会说想法、提修改意见或者问问题。每次回复分两部分：
 1. 先用一两句话回应：说明你改了什么、为什么，或者回答问题、给建议。像和合作者聊天，简短，不要复述整个脚本。
@@ -1012,10 +1026,11 @@ def start_director(body):
     return Job("视频导演").run(director_turn)
 
 
-async def to_tags(text, kind="sdxl"):
+async def to_tags(text, kind="sdxl", model=None):
     extra = "\n- 最后可以加一句简短的英文自然语言描述整体画面。" if kind == "anima" else ""
-    out, _ = await llm.complete(CFG["models"]["fast"], [{"role": "system", "content": TAG_SYS + extra}, {"role": "user", "content": text}],
-                                max_tokens=400, temperature=0.3)
+    m = model or await _fast_or_hot_gpu(own=0)
+    out, _ = await llm.complete(m, [{"role": "system", "content": TAG_SYS + extra}, {"role": "user", "content": text}],
+                                max_tokens=400, temperature=0.3, **NO_THINK)
     return out.strip().strip("`").strip()
 
 
@@ -1054,9 +1069,32 @@ def compose(prompt, model, preset=None):
 
 
 # ---------------------------------------------------------------- 工作流
-def wf_t2i(model, pos, neg, w, h, seed, prefix, lora_list=(), steps=None, cfg=None):
-    """lora_list：[(名字, 强度)]，模型和文本编码器都套上（LoraLoader）。steps、cfg 不给就按模型默认。"""
+def _hires_size(w, h):
+    return max(64, round(w * 1.5 / 64) * 64), max(64, round(h * 1.5 / 64) * 64)
+
+
+def _add_hires(wf, mdl, pos, neg, vae, w, h, seed, cfg, sampler, scheduler, steps=14, denoise=0.40):
+    """在 14:VAEDecode 后接 1.5 倍 RealESRGAN 放大 + 低重绘二次采样，并将 15:SaveImage 改接精修结果。"""
+    hw, hh = _hires_size(w, h)
+    wf.update({
+        "20": {"class_type": "UpscaleModelLoader", "inputs": {"model_name": UPSCALER}},
+        "21": {"class_type": "ImageUpscaleWithModel", "inputs": {"upscale_model": ["20", 0], "image": ["14", 0]}},
+        "22": {"class_type": "ImageScale", "inputs": {"image": ["21", 0], "upscale_method": "lanczos", "width": hw, "height": hh, "crop": "disabled"}},
+        "23": {"class_type": "VAEEncode", "inputs": {"pixels": ["22", 0], "vae": vae}},
+        "24": {"class_type": "KSampler", "inputs": {"model": mdl, "positive": pos, "negative": neg, "latent_image": ["23", 0],
+                                                    "seed": seed, "steps": steps, "cfg": cfg, "sampler_name": sampler, "scheduler": scheduler, "denoise": denoise}},
+        "25": {"class_type": "VAEDecode", "inputs": {"samples": ["24", 0], "vae": vae}},
+    })
+    wf["15"]["inputs"]["images"] = ["25", 0]
+    return wf
+
+
+def wf_t2i(model, pos, neg, w, h, seed, prefix, lora_list=(), steps=None, cfg=None, hires=False,
+           style_img=None, style_weight=0.85, style_mode="precise"):
+    """lora_list：[(名字, 强度)]，模型和文本编码器都套上（LoraLoader）。steps、cfg 不给就按模型默认；
+    hires 开启 1.5× 二次精绘（H3 Image 除外）；style_img 为 ComfyUI 已上传参考图名（SDXL 走 NoobAI IP-Adapter 风格剥离，H3 Image 走纯视觉参考）。"""
     m = MODELS[model]
+    use_cfg = cfg if cfg is not None else m["cfg"]
     if m["kind"] == "h3img":        # H3 Image：和 ComfyUI 官方模板一样，条件节点同时给出空 latent；负面用清零的条件（CFG 1 时用不上）
         mdl = ["1", 0]
         load = {"1": {"class_type": "UNETLoader", "inputs": {"unet_name": m["file"], "weight_dtype": "default"}},
@@ -1065,11 +1103,20 @@ def wf_t2i(model, pos, neg, w, h, seed, prefix, lora_list=(), steps=None, cfg=No
         for i, (name, st) in enumerate(lora_list):
             load[str(40 + i)] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": mdl, "lora_name": name, "strength_model": st}}
             mdl = [str(40 + i), 0]
+        cond = {"clip": ["2", 0], "vae": ["3", 0], "prompt": pos, "width": w, "height": h}
+        if style_img:
+            # 风格参考模式：不给条件节点传 vae，仅通过 Qwen3-VL 视觉编码参考光影/材质而不锁原图布局
+            load["50"] = {"class_type": "LoadImage", "inputs": {"image": style_img}}
+            cond.pop("vae", None)
+            cond["images.image_0"] = ["50", 0]
+            if "<Picture 1>" not in pos:
+                cond["prompt"] = ("Adopt ONLY the rendering style, lighting, color palette, and material textures from <Picture 1> "
+                                  "(do not copy the character, face, or pose). ") + pos
         return {**load,
-                "10": {"class_type": "MiniMaxH3ImageConditioning", "inputs": {"clip": ["2", 0], "vae": ["3", 0], "prompt": pos, "width": w, "height": h}},
+                "10": {"class_type": "MiniMaxH3ImageConditioning", "inputs": cond},
                 "11": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["10", 0]}},
                 "13": {"class_type": "KSampler", "inputs": {"model": mdl, "positive": ["10", 0], "negative": ["11", 0], "latent_image": ["10", 1],
-                                                            "seed": seed, "steps": steps or m["steps"], "cfg": cfg if cfg is not None else m["cfg"],
+                                                            "seed": seed, "steps": steps or m["steps"], "cfg": use_cfg,
                                                             "sampler_name": m["sampler"], "scheduler": m["scheduler"], "denoise": 1.0}},
                 "14": {"class_type": "VAEDecode", "inputs": {"samples": ["13", 0], "vae": ["3", 0]}},
                 "15": {"class_type": "SaveImage", "inputs": {"images": ["14", 0], "filename_prefix": prefix}}}
@@ -1082,21 +1129,26 @@ def wf_t2i(model, pos, neg, w, h, seed, prefix, lora_list=(), steps=None, cfg=No
             load[str(40 + i)] = {"class_type": "LoraLoader", "inputs": {"model": mdl, "clip": clip, "lora_name": name,
                                                                       "strength_model": st, "strength_clip": st}}
             mdl, clip = [str(40 + i), 0], [str(40 + i), 1]
-        return {**load,
-                "10": {"class_type": "TextEncodeQwenImage21", "inputs": {"clip": clip, "prompt": pos, "negative_prompt": neg, "resolution": 1024}},
-                "12": {"class_type": "EmptyLatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}},
-                "13": {"class_type": "KSampler", "inputs": {"model": mdl, "positive": ["10", 0], "negative": ["10", 1], "latent_image": ["12", 0],
-                                                            "seed": seed, "steps": steps or m["steps"], "cfg": cfg if cfg is not None else m["cfg"],
-                                                            "sampler_name": m["sampler"], "scheduler": m["scheduler"], "denoise": 1.0}},
-                "14": {"class_type": "VAEDecode", "inputs": {"samples": ["13", 0], "vae": vae}},
-                "15": {"class_type": "SaveImage", "inputs": {"images": ["14", 0], "filename_prefix": prefix}}}
+        wf = {**load,
+              "10": {"class_type": "TextEncodeQwenImage21", "inputs": {"clip": clip, "prompt": pos, "negative_prompt": neg, "resolution": 1024}},
+              "12": {"class_type": "EmptyLatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}},
+              "13": {"class_type": "KSampler", "inputs": {"model": mdl, "positive": ["10", 0], "negative": ["10", 1], "latent_image": ["12", 0],
+                                                          "seed": seed, "steps": steps or m["steps"], "cfg": use_cfg,
+                                                          "sampler_name": m["sampler"], "scheduler": m["scheduler"], "denoise": 1.0}},
+              "14": {"class_type": "VAEDecode", "inputs": {"samples": ["13", 0], "vae": vae}},
+              "15": {"class_type": "SaveImage", "inputs": {"images": ["14", 0], "filename_prefix": prefix}}}
+        return _add_hires(wf, mdl, ["10", 0], ["10", 1], vae, w, h, seed, use_cfg, m["sampler"], m["scheduler"], steps=4, denoise=0.40) if hires else wf
     if m["kind"] == "sdxl":
+        ztsnr = bool(m.get("ztsnr"))
         load = {"1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": m["file"]}},
-                "2": {"class_type": "ModelSamplingDiscrete", "inputs": {"model": ["1", 0], "sampling": "v_prediction", "zsnr": False}}}
+                "2": {"class_type": "ModelSamplingDiscrete", "inputs": {"model": ["1", 0], "sampling": "v_prediction", "zsnr": ztsnr}}}
         mdl, clip, vae = ["2", 0], ["1", 1], ["1", 2]
         if not m.get("vpred", True):        # 普通（eps）SDXL 底模：不套 v-prediction
             del load["2"]
             mdl = ["1", 0]
+        elif ztsnr:                         # V-pred + ztsnr 底模（如 NoobAI-XL Vpred 1.0）：配 RescaleCFG 防过曝烧色并释放暗房动态范围
+            load["3"] = {"class_type": "RescaleCFG", "inputs": {"model": mdl, "multiplier": 0.7}}
+            mdl = ["3", 0]
     else:
         load = {"1": {"class_type": "UNETLoader", "inputs": {"unet_name": m["file"], "weight_dtype": "default"}},
                 "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen_3_06b_base.safetensors", "type": "stable_diffusion", "device": "default"}},
@@ -1106,15 +1158,27 @@ def wf_t2i(model, pos, neg, w, h, seed, prefix, lora_list=(), steps=None, cfg=No
         load[str(40 + i)] = {"class_type": "LoraLoader", "inputs": {"model": mdl, "clip": clip, "lora_name": name,
                                                                   "strength_model": st, "strength_clip": st}}
         mdl, clip = [str(40 + i), 0], [str(40 + i), 1]
-    return {**load,
-            "10": {"class_type": "CLIPTextEncode", "inputs": {"clip": clip, "text": pos}},
-            "11": {"class_type": "CLIPTextEncode", "inputs": {"clip": clip, "text": neg}},
-            "12": {"class_type": "EmptyLatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}},
-            "13": {"class_type": "KSampler", "inputs": {"model": mdl, "positive": ["10", 0], "negative": ["11", 0], "latent_image": ["12", 0],
-                                                        "seed": seed, "steps": steps or m["steps"], "cfg": cfg if cfg is not None else m["cfg"], "sampler_name": m["sampler"],
-                                                        "scheduler": m["scheduler"], "denoise": 1.0}},
-            "14": {"class_type": "VAEDecode", "inputs": {"samples": ["13", 0], "vae": vae}},
-            "15": {"class_type": "SaveImage", "inputs": {"images": ["14", 0], "filename_prefix": prefix}}}
+    if style_img and m["kind"] == "sdxl":
+        precise = style_mode != "standard"
+        load["50"] = {"class_type": "LoadImage", "inputs": {"image": style_img}}
+        load["51"] = {"class_type": "CLIPVisionLoader", "inputs": {"clip_name": IPA_CLIP}}
+        load["52"] = {"class_type": "IPAdapterModelLoader", "inputs": {"ipadapter_file": IPA_NOOB}}
+        load["53"] = {"class_type": "IPAdapterAdvanced", "inputs": {
+            "model": mdl, "ipadapter": ["52", 0], "image": ["50", 0], "clip_vision": ["51", 0],
+            "weight": float(style_weight), "weight_type": "style transfer precise" if precise else "style transfer",
+            "combine_embeds": "concat", "start_at": 0.0, "end_at": 1.0, "embeds_scaling": "K+V" if precise else "V only",
+        }}
+        mdl = ["53", 0]
+    wf = {**load,
+          "10": {"class_type": "CLIPTextEncode", "inputs": {"clip": clip, "text": pos}},
+          "11": {"class_type": "CLIPTextEncode", "inputs": {"clip": clip, "text": neg}},
+          "12": {"class_type": "EmptyLatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}},
+          "13": {"class_type": "KSampler", "inputs": {"model": mdl, "positive": ["10", 0], "negative": ["11", 0], "latent_image": ["12", 0],
+                                                      "seed": seed, "steps": steps or m["steps"], "cfg": use_cfg, "sampler_name": m["sampler"],
+                                                      "scheduler": m["scheduler"], "denoise": 1.0}},
+          "14": {"class_type": "VAEDecode", "inputs": {"samples": ["13", 0], "vae": vae}},
+          "15": {"class_type": "SaveImage", "inputs": {"images": ["14", 0], "filename_prefix": prefix}}}
+    return _add_hires(wf, mdl, ["10", 0], ["11", 0], vae, w, h, seed, use_cfg, m["sampler"], m["scheduler"], steps=14, denoise=0.40) if hires else wf
 
 
 def wf_edit(image_name, instruction, seed, prefix):
@@ -1190,14 +1254,18 @@ def wf_video(model, prompt, w, h, frames, seed, prefix, images=(), lora_list=(),
     if shift or m.get("fast"):
         n["31"] = {"class_type": "MiniMaxH3SigmaShift", "inputs": {"model": mdl, "shift_video": float(sv), "shift_audio": float(sa)}}
         mdl = ["31", 0]
+    use_steps = steps or m["steps"]
     if m.get("fast"):                     # FastH3：模板里的注意力后端 + 视频稀疏注意力（VSA）
         n["32"] = {"class_type": "ModelAttentionBackend", "inputs": {"model": mdl, "attention": "comfy kitchen attention"}}
         n["33"] = {"class_type": "BlockSparseAttention", "inputs": {"model": ["32", 0], "selection": "vsa", "selection.keep_percent": 10.0,
                                                                     "start_percent": 0.2, "end_percent": 1.0, "dense_blocks": "", "min_tokens": 12288,
                                                                     "extra_tokens": 256, "sink_conditioning": "exact_kv_and_rows", "verbose": False}}
         mdl = ["33", 0]
+    else:                                 # H3（2026-12-09 消融实测）：仅开稠密 INT8 注意力（采样快 1.68× 且局部细节/抖动与原版一致）；Sol-Attn/EasyCache/Sol-VAE 均会降细节或引入表面抖动，不启用
+        n["32"] = {"class_type": "ModelAttentionBackend", "inputs": {"model": mdl, "attention": "comfy kitchen attention"}}
+        mdl = ["32", 0]
     n.update({
-        "8": {"class_type": "BasicScheduler", "inputs": {"model": mdl, "scheduler": "simple", "steps": steps or m["steps"], "denoise": 1.0}},
+        "8": {"class_type": "BasicScheduler", "inputs": {"model": mdl, "scheduler": "simple", "steps": use_steps, "denoise": 1.0}},
         "9": {"class_type": "BasicGuider", "inputs": {"model": mdl, "conditioning": positive}},
         "10": {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["6", 0], "guider": ["9", 0], "sampler": ["7", 0], "sigmas": ["8", 0],
                                                                  "latent_image": ["5", 1]}},
@@ -1350,7 +1418,7 @@ def log_history(rec):
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
-def history(n=60):
+def history(n=300):
     try:
         lines = open(HISTORY_PATH, encoding="utf-8").read().splitlines()[-n * 2:]
     except OSError:
@@ -1368,7 +1436,7 @@ def history(n=60):
 
 # ---------------------------------------------------------------- 对外：生成、改图、放大
 async def generate(prompt, model=None, size="portrait", count=1, seed=None, preset_id=None, emit=None, stop=None, folder=None,
-                   lora=None, steps=None, cfg=None, enhance=True):
+                   lora=None, steps=None, cfg=None, enhance=True, hires=False, style_data=None, style_weight=0.85, style_mode="precise"):
     """返回 [(路径, 种子)]。prompt 有中文时先让 9B 转成标签。lora：[{name, strength}]；steps、cfg 空着就按模型默认。
     H3 Image：enhance 为真时先用官方扩写模板让 9B 扩写成详细的英文描述（失败就用原文）。"""
     preset = next((p for p in load_presets() if p["id"] == preset_id), None) if preset_id else None
@@ -1383,23 +1451,29 @@ async def generate(prompt, model=None, size="portrait", count=1, seed=None, pres
     raw = prompt.strip()
     if not raw:
         raise ValueError("提示词是空的")
-    await check_prompt(raw)
     tags = raw
     kind = MODELS[model]["kind"]
+    sw = max(0.1, min(float(style_weight if style_weight is not None else 0.85), 1.5))
+    sm = "standard" if style_mode == "standard" else "precise"
+    if style_data:
+        if kind not in ("sdxl", "h3img"):
+            raise ValueError("当前模型暂不支持风格参考图，请切到 NoobAI-XL 或 H3 Image")
+        if kind == "sdxl" and not style_ref_available():
+            raise ValueError("缺少风格参考所需权重（CLIP-ViT-H 或 NoobAI IP-Adapter）")
     if kind == "h3img":
         if enhance:
+            enhancer = await _fast_or_hot_gpu(own=1)
             if emit:
-                emit({"type": "status", "text": "正在扩写提示词（9B）"})
-            tags = await h3_enhance(raw)
+                emit({"type": "status", "text": f"正在扩写提示词（{writer_name(enhancer)}）"})
+            tags = await h3_enhance(raw, enhancer)
             if tags != raw:
-                await check_prompt(tags)
                 if emit:
                     emit({"type": "tags", "text": tags, "label": "expand"})
     elif has_chinese(raw) and kind != "qwen":     # Qwen-Image 直接读中文，不转标签
+        tagger = await _fast_or_hot_gpu(own=1)
         if emit:
-            emit({"type": "status", "text": "正在把描述转成标签（9B）"})
-        tags = await to_tags(raw, kind)
-        await check_prompt(tags)
+            emit({"type": "status", "text": f"正在把描述转成标签（{writer_name(tagger)}）"})
+        tags = await to_tags(raw, kind, tagger)
         if emit:
             emit({"type": "tags", "text": tags})
     pos, neg = compose(tags, model, preset)
@@ -1407,21 +1481,30 @@ async def generate(prompt, model=None, size="portrait", count=1, seed=None, pres
         w, h = (lambda wh: (wh[0] * 2, wh[1] * 2))(SIZES[size]) if size in SIZES else parse_size(size, SIZES, "portrait", 1024, 4096, 32)
     else:
         w, h = parse_size(size, SIZES, "portrait", 512, 2048, 64)
+    use_hires = bool(hires) and kind != "h3img"
+    out_w, out_h = _hires_size(w, h) if use_hires else (w, h)
     base = seed if isinstance(seed, int) and seed >= 0 else random.randint(1, 2**31 - 1)
+    sref_note = (f" · 风格参考 {sw:g}" if kind == "sdxl" else " · 风格参考") if style_data else ""
     if emit:
-        emit({"type": "start", "n": count, "model": MODELS[model]["name"] + lora_note(ll), "positive": pos, "negative": neg, "size": f"{w}×{h}"})
+        emit({"type": "start", "n": count, "model": MODELS[model]["name"] + lora_note(ll) + sref_note + (" · 高清精绘" if use_hires else ""),
+              "positive": pos, "negative": neg, "size": f"{out_w}×{out_h}"})
+    # 扩写/转标签后再传参考图给 ComfyUI，避免提前拉起 ComfyUI 挤掉热显卡对话模型
+    style_name = await upload(style_data, f"hub_style_{uuid.uuid4().hex[:8]}.png") if style_data else None
     out = []
     for i in range(count):
         if stop and stop():
             break
         t0 = time.time()
         s = base + i
-        imgs = await run_wf(wf_t2i(model, pos, neg, w, h, s, "hub/t2i", ll, steps, cfg), stop)
+        imgs = await run_wf(wf_t2i(model, pos, neg, w, h, s, "hub/t2i", ll, steps, cfg, hires=use_hires,
+                                   style_img=style_name, style_weight=sw, style_mode=sm), stop)
         if not imgs:
             break
         p = save_image(imgs[0], str(s), folder)
         rec = {"path": p, "show": display(p), "kind": "t2i", "model": model, "prompt": raw, "tags": tags, "positive": pos, "negative": neg,
-               "seed": s, "size": f"{w}×{h}", "sizekey": size, "preset": preset["name"] if preset else "", "secs": round(time.time() - t0, 1), "time": time.time(),
+               "seed": s, "size": f"{out_w}×{out_h}", "sizekey": size, "preset": preset["name"] if preset else "", "secs": round(time.time() - t0, 1), "time": time.time(),
+               **({"hires": True} if use_hires else {}),
+               **({"style_ref": True, "style_weight": round(sw, 2), "style_mode": sm} if style_data else {}),
                **lora_rec(ll, steps, cfg)}
         log_history(rec)
         out.append((p, s))
@@ -1432,7 +1515,6 @@ async def generate(prompt, model=None, size="portrait", count=1, seed=None, pres
 
 async def edit(data, instruction, seed=None, emit=None, stop=None, folder=None):
     out_dir(folder)
-    await check_edit(data, instruction)
     t0 = time.time()
     name = await upload(data, f"hub_edit_{uuid.uuid4().hex[:8]}.png")
     s = seed if isinstance(seed, int) and seed >= 0 else random.randint(1, 2**31 - 1)
@@ -1516,7 +1598,6 @@ async def video(prompt, model=None, size="landscape", secs=5, seed=None, data=No
     raw = prompt.strip()
     if not raw:
         raise ValueError("提示词是空的")
-    await check_prompt(raw)
     secs = max(1, min(int(secs or 5), 20))
     w, h = parse_size(size, VIDEO_SIZES, "landscape", 256, 1280, 32)
     s = seed if isinstance(seed, int) and seed >= 0 else random.randint(1, 2**31 - 1)
@@ -1534,8 +1615,6 @@ async def video(prompt, model=None, size="landscape", secs=5, seed=None, data=No
     else:
         remap = {i + 1: i + 1 for i in range(len(refs))}
     text = norm_pics(raw, remap)
-    for d, _role in refs:
-        await check_edit(d, text)
     use = steps or min([k["steps"] for k in known] or [m["steps"]])
     # 预计用时：选了加速 LoRA、步数没改，用它的实测；否则按步数比例估
     base = known[0]["secs"] if known and not steps and model == "h3" else m["secs"] * use / m["steps"]
@@ -1549,6 +1628,8 @@ async def video(prompt, model=None, size="landscape", secs=5, seed=None, data=No
     if need and emit:      # 脚本按更长的片子排的：明说，不悄悄压缩
         emit({"type": "status", "text": f"注意：脚本里的镜头排到了 {need} 秒的片子，现在片长只有 {secs} 秒，镜头时间按 {secs} 秒重新平均分配"})
     writer = writer_model(writer)
+    if enhance and writer == CFG["models"]["fast"]:
+        writer = await _fast_or_hot_gpu(own=1)
     if enhance and gpu_clash(writer, own=1):       # 另一个出图任务正用着 ComfyUI：显卡上的模型会把它挤掉，这次改用常驻小模型
         writer = CFG["models"]["fast"]
         if emit:
@@ -1558,7 +1639,6 @@ async def video(prompt, model=None, size="landscape", secs=5, seed=None, data=No
     final = (await h3_ref_prompt(text, frames / 24, roles, enhance, writer) if full
              else await h3_video_prompt(text, frames / 24, tuple(roles), enhance, writer))
     if final != raw:
-        await check_prompt(final)
         if emit:
             emit({"type": "tags", "text": final, "label": "expand"})
     if emit:
@@ -1597,8 +1677,12 @@ def start_job(body, data=None):
                         shift_video=body.get("shift_video"), shift_audio=body.get("shift_audio"),
                         refs=data if isinstance(data, list) else None, writer=body.get("writer"), **kw)
         else:
+            sref = body.get("style_ref") if isinstance(body.get("style_ref"), dict) else {}
             await generate(body.get("prompt") or "", body.get("model"), body.get("size") or "portrait",
                            max(1, min(int(body.get("count") or 1), 16)), body.get("seed"), body.get("preset"),
-                           lora=body.get("loras"), steps=body.get("steps"), cfg=body.get("cfg"), enhance=body.get("enhance", True), **kw)
+                           lora=body.get("loras"), steps=body.get("steps"), cfg=body.get("cfg"), enhance=body.get("enhance", True),
+                           hires=bool(body.get("hires")), style_data=data,
+                           style_weight=sref.get("weight", body.get("style_weight", 0.85)),
+                           style_mode=sref.get("mode", body.get("style_mode", "precise")), **kw)
         job.emit({"type": "done", "secs": round(time.time() - job.t0, 1), "stopped": job.stopped})
     return Job("image").run(go)

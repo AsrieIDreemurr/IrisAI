@@ -31,6 +31,11 @@ async def _running_ids(fresh=False):
     return _running["ids"]
 
 
+async def running_ids(fresh=False):
+    """返回调度器里正在跑的模型集合；查不到返回 None。"""
+    return await _running_ids(fresh=fresh)
+
+
 async def is_running(model, fresh=False):
     """某模型当前是否在调度器里运行；调度器查不到时返回 None。"""
     ids = await _running_ids(fresh=fresh)
@@ -114,8 +119,6 @@ async def stream_chat(model, messages, tools=None, think=False, max_tokens=8192,
             if item[0] == "meta":
                 finish, usage, timings, ended = item[1]
                 continue
-            if item[0] in ("content", "think"):
-                llmlog.delta(rec, item[0], item[1])      # 日志页实时显示
             yield item
     except BaseException as e:      # 中途被断开（思考到上限、用户停止）也记下已经收到的部分
         cut = isinstance(e, (GeneratorExit, asyncio.CancelledError))

@@ -50,9 +50,28 @@ def spawn_outside_job(out_path, err_path):
     return r.returncode == 0
 
 
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def get(path):
     req = urllib.request.Request("http://127.0.0.1:8088" + path, headers={"Authorization": "Bearer " + KEY})
-    return json.load(urllib.request.urlopen(req, timeout=10))
+    return json.load(OPENER.open(req, timeout=10))
+
+
+def post_json(path, body):
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        "http://127.0.0.1:8088" + path, data=data,
+        headers={"Authorization": "Bearer " + KEY, "Content-Type": "application/json"}, method="POST",
+    )
+    return json.load(OPENER.open(req, timeout=10))
+
+
+def set_maintenance(enabled, reason="服务正在重启，请几秒后重试", ttl=60):
+    try:
+        return post_json("/api/maintenance", {"enabled": enabled, "reason": reason, "ttl": ttl})
+    except Exception:
+        return None
 
 
 def busy():
@@ -91,8 +110,23 @@ def main():
     else:
         log("等了 10 分钟仍有对话在运行，这次不重启")
         return 1
+    # 开启维护态拒收新任务，再复查一次避免检查与停机空窗内混入新请求
+    maint = set_maintenance(True, "服务正在重启，请几秒后重试", ttl=60)
+    if maint is not None and not maint.get("idle"):
+        for _ in range(15):
+            time.sleep(2)
+            try:
+                if not busy():
+                    break
+            except Exception:
+                break
+        else:
+            set_maintenance(False)
+            log("维护态开启后仍有新任务未结束，退出维护态并取消本次重启")
+            return 1
     procs = hub_procs()
     if len(procs) != 1:
+        set_maintenance(False)
         log("无法唯一识别正式 Hub，取消重启")
         return 1
     for p in procs:

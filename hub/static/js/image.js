@@ -9,6 +9,8 @@ const LS = 'img';
 let info = { models: [], presets: [], history: [], video_models: [], video_folders: [] };
 let job = null, tab = 't2i', active = false, viewFile = null;
 const src = { edit: null, up: null, vid: null };     // {path} 或 {data}，显示用 url
+let sref = null;                                      // 风格参考图：{path | data, url}
+const sfile = Object.assign(document.createElement('input'), { type: 'file', accept: 'image/*' });
 const isVideo = () => tab === 'video';
 const BASES = { image: '图片', video: '视频' };       // 沙箱下的文件夹
 const live = [];                          // 这次任务已出的图
@@ -42,12 +44,60 @@ function modelSelect(cur) {
 // Qwen-Image 直接读中文句子：不显示“转成标签”，提示也换掉
 const T2I_HINT = $('#img-prompt').placeholder;
 // H3 Image：同样直接写句子，另有“扩写”开关；按 2048×2048 的面积出图，尺寸下拉里的数字跟着翻倍
+function curKind() { return info.models.find(m => m.id === $('#img-model').value)?.kind; }
+function canStyleRef() { const k = curKind(); return (k === 'sdxl' && info.style_ref_ok !== false) || k === 'h3img'; }
+
+function srefRender() {
+  const btn = $('#img-sref-btn'), box = $('#img-sref-box'), card = $('#img-sref-card');
+  if (!btn || !box || !card) return;
+  const ok = canStyleRef(), sdxl = curKind() === 'sdxl';
+  btn.hidden = !ok;
+  if (!ok) { box.classList.remove('open'); return; }
+  const st = load(), w = +(st.srefWeight ?? 0.85), mode = st.srefMode === 'standard' ? 'standard' : 'precise';
+  btn.classList.toggle('on', !!sref);
+  btn.textContent = sref ? (sdxl ? `风格参考 ${w.toFixed(2).replace(/0$/, '')}` : '风格参考 ✓') : '风格参考';
+  card.innerHTML = `<div class="lp-head"><b>风格参考</b><span class="hint">${sdxl ? 'NoobAI IP-Adapter（仅迁光影与材质，不抄人物）' : 'H3 Image 视觉参考（仅迁光影与材质）'}</span>
+    <span class="sp"></span><button type="button" class="btn sm" data-sref-close>收起</button></div>
+    <div class="sref-row">
+      ${sref ? `<img class="sref-thumb" src="${esc(sref.url)}" alt="" data-zoom-src="${esc(sref.url)}">
+        <button type="button" class="btn sm" data-sref-pick>换图</button>
+        <button type="button" class="btn sm" data-sref-clear>清除</button>`
+        : `<button type="button" class="sref-drop" data-sref-pick>选图 / 拖进来 / Ctrl+V 粘贴参考图</button>`}
+      ${sdxl ? `<label class="sref-ctl" title="越大越贴近参考图的光影与材质（推荐 0.70–0.95）">强度
+        <input type="range" min="0.2" max="1.2" step="0.05" value="${w}" data-sref-w>
+        <span data-sref-wv>${w.toFixed(2)}</span></label>
+        <select data-sref-mode title="精准风格（K+V）保质感更强；标准风格（V only）自由度略高">
+          <option value="precise"${mode === 'precise' ? ' selected' : ''}>精准风格</option>
+          <option value="standard"${mode === 'standard' ? ' selected' : ''}>标准风格</option>
+        </select>` : ''}
+    </div>`;
+}
+
+function srefOpen(force) {
+  const box = $('#img-sref-box');
+  if (!box || !canStyleRef()) return;
+  const open = force === undefined ? !box.classList.contains('open') : !!force;
+  if (open) $('#img-lora-box')?.classList.remove('open');
+  box.classList.toggle('open', open);
+  srefRender();
+}
+
+function setSrefBlob(blob) {
+  if (!blob?.type?.startsWith('image/')) { toast('这不是图片'); return; }
+  const r = new FileReader();
+  r.onload = () => { sref = { data: r.result, url: r.result }; srefRender(); };
+  r.readAsDataURL(blob);
+}
+
 function modelHint() {
-  const kind = info.models.find(m => m.id === $('#img-model').value)?.kind;
+  const kind = curKind();
   const q = kind === 'qwen' || kind === 'h3img', h3 = kind === 'h3img';
   $('#img-totags').hidden = q;
+  $('#img-hires').hidden = h3;
+  $('#img-hires').classList.toggle('on', !!load().hires);
   $('#img-enhance').hidden = !h3;
   $('#img-enhance').classList.toggle('on', load().enhance !== false);
+  srefRender();
   $('#img-prompt').placeholder = q ? '描述画面，直接写中文句子；画面里要出现的字写在引号里。Ctrl+Enter 生成' : T2I_HINT;
   for (const o of $('#img-size').options) {
     o.dataset.base ??= o.textContent;
@@ -393,12 +443,23 @@ function initCustom() {
 }
 const numOrNull = v => (v ?? '').toString().trim() === '' ? null : +v;
 
-// ---------------------------------------------------------------- 图库
-// 在 沙箱\图片（视频是 沙箱\视频）下哪个子文件夹（根目录返回空）
-const subOf = r => (r.show || '').replace(/^沙箱\\(图片|视频)\\?/, '').replace(/\\?[^\\]*$/, '');
+// ---------------------------------------------------------------- 图库（按子文件夹分层显示，点文件夹卡片可进入）
+// 归一化子文件夹相对路径（根目录返回空串 ""，子目录用 \ 分隔）
+const normSub = s => (s || '').replace(/\//g, '\\').replace(/^\\+|\\+$/g, '');
+const subOf = r => {
+  const s = (r.show || '').replace(/^沙箱\\(图片|视频)\\?/, '');
+  return s.includes('\\') ? normSub(s.slice(0, s.lastIndexOf('\\'))) : '';
+};
+const galKey = () => isVideo() ? 'vgalDir' : 'galDir';
+const curGalDir = () => normSub(load()[galKey()] || '');
+function setGalDir(dir) { save({ [galKey()]: normSub(dir) }); gallery(); }
 
-// 卡片说明：子文件夹名单独放（界面切成英文时，文件夹名是你起的，不翻）
-const metaHtml = (r, meta) => { const sub = subOf(r); return (sub ? `<span data-noi18n>${esc(sub)}</span>${meta ? ' · ' : ''}` : '') + esc(meta); };
+// 卡片说明：留在当前目录里时不再重复显示目录名
+const metaHtml = (r, meta) => {
+  const sub = subOf(r), cur = curGalDir();
+  const showSub = sub && sub.toLowerCase() !== cur.toLowerCase();
+  return (showSub ? `<span data-noi18n>${esc(sub)}</span>${meta ? ' · ' : ''}` : '') + esc(meta);
+};
 
 function vcard(r) {
   const ls = r.model === 'h3turbo' ? [{ name: '加速' }] : r.loras || [], fast = ls.filter(x => x.name === '加速' || loraBy(x.name)?.steps).length;
@@ -416,7 +477,7 @@ function vcard(r) {
 
 function card(r) {
   if (r.kind === 'video') return vcard(r);
-  const meta = [r.kind === 'edit' ? '改图' : r.kind === 'upscale' ? '放大' : (info.models.find(m => m.id === r.model)?.name || r.model) + (r.loras?.length ? ` + LoRA ${r.loras.length}` : ''),
+  const meta = [r.kind === 'edit' ? '改图' : r.kind === 'upscale' ? '放大' : (info.models.find(m => m.id === r.model)?.name || r.model) + (r.loras?.length ? ` + LoRA ${r.loras.length}` : '') + (r.style_ref ? ' + 风格参考' : '') + (r.hires ? ' + 高清精绘' : ''),
                 r.seed != null ? '种子 ' + r.seed : '', r.secs != null ? r.secs + ' 秒' : ''].filter(Boolean).join(' · ');
   return `<div class="card" title="${esc(r.prompt || '')}"><img src="${raw(r.path)}" alt="" loading="lazy" data-zoom-src="${esc(r.path)}" draggable="true">
     <div class="meta2">${metaHtml(r, meta)}</div>
@@ -425,15 +486,89 @@ function card(r) {
       ${r.kind === 't2i' ? '<button data-act="again">同参数</button><button data-act="copy">复制提示词</button>' : ''}<button data-act="del" class="del">删除</button></div></div>`;
 }
 
+function folderCard(path, name, recs, subCount, v) {
+  const covers = recs.slice(0, v ? 1 : 4);
+  let thumb = `<div class="fthumb empty"><svg class="i"><use href="#ic-dir"/></svg></div>`;
+  if (covers.length) {
+    const cls = !v && covers.length >= 2 ? 'fthumb mosaic' : 'fthumb single';
+    const media = covers.map(r => v
+      ? `<video src="${raw(r.path)}" muted preload="metadata" playsinline></video>`
+      : `<img src="${raw(r.path)}" alt="" loading="lazy">`).join('');
+    thumb = `<div class="${cls}">${media}<span class="fbadge"><svg class="i"><use href="#ic-dir"/></svg>${recs.length}</span></div>`;
+  }
+  const sub = [recs.length ? `${recs.length} ${v ? '个视频' : '张图片'}` : '', subCount ? `${subCount} 个子文件夹` : ''].filter(Boolean).join(' · ') || '空文件夹';
+  return `<div class="card fcard" data-gal-dir="${esc(path)}" title="点开文件夹：${esc(path)}">${thumb}
+    <div class="fname" data-noi18n>${esc(name)}</div><div class="fsub">${esc(sub)}</div></div>`;
+}
+
 function gallery() {
-  const v = isVideo(), mine = r => (r.kind === 'video') === v;
+  const v = isVideo(), mine = r => (r.kind === 'video') === v, baseName = v ? '视频' : '图片';
   const seen = new Set(live.map(r => r.path));
-  const pending = job && jobKind === (v ? 'video' : 'image') ? `<div class="card pending"><span class="spin"></span><span id="img-pending-text">生成中</span></div>` : '';
+  const allRecs = [...live.filter(mine).slice().reverse(), ...info.history.filter(r => !seen.has(r.path) && mine(r))];
+
+  // 收集真实目录（含空文件夹与多级目录）+ 历史记录里出现的目录
+  const dirMap = new Map();        // lower -> canonical relative path
+  const addDir = d => {
+    const n = normSub(d);
+    if (!n) return;
+    const parts = n.split('\\');
+    for (let i = 1; i <= parts.length; i++) {
+      const p = parts.slice(0, i).join('\\'), k = p.toLowerCase();
+      if (!dirMap.has(k)) dirMap.set(k, p);
+    }
+  };
+  ((v ? info.video_folders : info.folders) || []).forEach(addDir);
+  allRecs.forEach(r => addDir(subOf(r)));
+
+  // 若当前浏览目录已被删/改名，自动回退到最近的尚存父目录或根目录
+  let cur = curGalDir();
+  while (cur && !dirMap.has(cur.toLowerCase())) {
+    const idx = cur.lastIndexOf('\\');
+    cur = idx > 0 ? cur.slice(0, idx) : '';
+  }
+  if (cur !== curGalDir()) save({ [galKey()]: cur });
+  const curCanon = cur ? dirMap.get(cur.toLowerCase()) : '';
+  const curLow = curCanon.toLowerCase();
+  const prefix = curLow ? curLow + '\\' : '';
+
+  // 当前目录的直接子文件夹
+  const childDirs = [...dirMap.values()].filter(d => {
+    const dl = d.toLowerCase();
+    if (!curLow) return !dl.includes('\\');
+    return dl.startsWith(prefix) && !dl.slice(prefix.length).includes('\\');
+  }).sort((a, b) => a.localeCompare(b, 'zh-CN'));
+
+  // 属于当前目录的直接文件（不再把子文件夹文件平铺出来）
+  const directRecs = allRecs.filter(r => subOf(r).toLowerCase() === curLow);
+
+  // 顶部面包屑导航 + 返回上级
+  const segs = curCanon ? curCanon.split('\\') : [];
+  const parentDir = segs.length > 1 ? segs.slice(0, -1).join('\\') : '';
+  const crumbs = [`<button type="button" class="gal-crumb${curCanon ? '' : ' cur'}" data-gal-dir="">${baseName}</button>`];
+  segs.forEach((seg, i) => {
+    const p = segs.slice(0, i + 1).join('\\'), last = i === segs.length - 1;
+    crumbs.push(`<span class="gal-sep">/</span><button type="button" class="gal-crumb${last ? ' cur' : ''}" data-gal-dir="${esc(p)}" data-noi18n>${esc(seg)}</button>`);
+  });
+  const stat = [childDirs.length ? `${childDirs.length} 个文件夹` : '', directRecs.length ? `${directRecs.length} ${v ? '个视频' : '张'}` : ''].filter(Boolean).join(' · ');
+  $('#img-gal-label').className = 'label gal-head';
+  $('#img-gal-label').innerHTML = `${curCanon ? `<button type="button" class="btn sm" data-gal-dir="${esc(parentDir)}">返回上级</button>` : ''}
+    <div class="gal-crumbs">${crumbs.join('')}</div>${stat ? `<span class="gal-stat">${esc(stat)}</span>` : ''}`;
+
+  // 渲染子文件夹卡片（按最新文件时间降序，空文件夹排后）
+  const folderHtml = childDirs.map(d => {
+    const dl = d.toLowerCase(), dp = dl + '\\';
+    const inside = allRecs.filter(r => { const s = subOf(r).toLowerCase(); return s === dl || s.startsWith(dp); });
+    const subCnt = [...dirMap.values()].filter(x => x.toLowerCase().startsWith(dp)).length;
+    return { d, inside, subCnt, latest: inside[0]?.time || 0 };
+  }).sort((a, b) => (b.latest - a.latest) || a.d.localeCompare(b.d, 'zh-CN'))
+    .map(x => folderCard(x.d, x.d.split('\\').pop(), x.inside, x.subCnt, v)).join('');
+
+  const targetDir = normSub(folder() || '').toLowerCase();
+  const pending = job && jobKind === (v ? 'video' : 'image') && targetDir === curLow
+    ? `<div class="card pending"><span class="spin"></span><span id="img-pending-text">生成中</span></div>` : '';
   $('#img-gallery').classList.toggle('vids', v);
-  $('#img-gal-label').textContent = '最近生成';
-  $('#img-gallery').innerHTML = pending + live.filter(mine).slice().reverse().map(card).join('') +
-    info.history.filter(r => !seen.has(r.path) && mine(r)).map(card).join('') ||
-    `<div class="hint">还没有${v ? '视频' : '图片'}</div>`;
+  $('#img-gallery').innerHTML = pending + folderHtml + directRecs.map(card).join('') ||
+    `<div class="hint">${curCanon ? '这个文件夹里还没有' : '还没有'}${v ? '视频' : '图片'}</div>`;
 }
 
 // 删除：移到 沙箱\.回收站（和文件管理器的删除一样，能找回来）
@@ -492,7 +627,7 @@ async function start(body) {
     const r = await api('/api/img/jobs', { method: 'POST', body });
     if (r.agent_busy) toast(`Agent 正在运行：生成${body.kind === 'video' ? '视频' : '图片'}要换显卡上的模型，Agent 下一步会重新加载`, 4500);
     const kind = body.kind === 'video' ? 'video' : 'image';
-    save({ job: r.job, jobKind: kind });
+    save({ job: r.job, jobKind: kind, [kind === 'video' ? 'vgalDir' : 'galDir']: normSub(body.folder || '') });
     follow(r.job, kind);
   } catch (e) { status(`<div class="err-line">${esc(e.message)}</div>`); }
 }
@@ -602,10 +737,12 @@ function vrefDel(i) {
 }
 
 function genBody(extra = {}) {
-  const seed = $('#img-seed').value.trim();
+  const seed = $('#img-seed').value.trim(), st = load();
+  const sr = sref && canStyleRef() ? { style_ref: { ...(sref.path ? { path: sref.path } : { image: sref.data }),
+                                                    weight: +(st.srefWeight ?? 0.85), mode: st.srefMode === 'standard' ? 'standard' : 'precise' } } : {};
   return { kind: 't2i', prompt: $('#img-prompt').value, model: $('#img-model').value, preset: $('#img-preset').value || null,
            size: $('#img-size').value, count: +$('#img-count').value, seed: seed === '' ? null : +seed, folder: folder(),
-           loras: activeLoras('image'), ...params('image'), enhance: load().enhance !== false, ...extra };
+           loras: activeLoras('image'), ...params('image'), enhance: st.enhance !== false, hires: !!st.hires, ...sr, ...extra };
 }
 
 function srcBody(which) {
@@ -650,6 +787,7 @@ function switchTab(t) {
   $('#img-tabs').hidden = isVideo();
   document.querySelectorAll('.img-tab').forEach(x => { x.hidden = x.dataset.tab !== t; });
   syncBtns();
+  if (t !== 't2i') $('#img-sref-box')?.classList.remove('open');
   save(isVideo() ? { tab: t } : { tab: t, imgTab: t });
   if (was !== isVideo()) { folderSelect(); gallery(); }
   if (info.loras) loraBox();
@@ -841,7 +979,37 @@ export async function initImage() {
     if (p?.model && info.models.some(m => m.id === p.model && m.ok)) { $('#img-model').value = p.model; save({ model: p.model }); modelHint(); }
     save({ preset: $('#img-preset').value }); note();
   };
+  $('#img-hires').onclick = () => { save({ hires: !load().hires }); modelHint(); };
   $('#img-enhance').onclick = () => { save({ enhance: load().enhance === false }); modelHint(); };
+  $('#img-sref-btn').onclick = () => srefOpen();
+  sfile.onchange = () => { if (sfile.files[0]) setSrefBlob(sfile.files[0]); };
+  const scard = $('#img-sref-card');
+  scard.addEventListener('click', e => {
+    if (e.target.closest('[data-sref-close]')) { srefOpen(false); return; }
+    if (e.target.closest('[data-sref-pick]')) { sfile.value = ''; sfile.click(); return; }
+    if (e.target.closest('[data-sref-clear]')) { sref = null; srefRender(); return; }
+    const z = e.target.closest('img[data-zoom-src]'); if (z) emit('zoom', z.src);
+  });
+  scard.addEventListener('input', e => {
+    const r = e.target.closest('[data-sref-w]');
+    if (r) {
+      const v = +r.value; save({ srefWeight: v });
+      const lb = scard.querySelector('[data-sref-wv]'); if (lb) lb.textContent = v.toFixed(2);
+      if (sref) $('#img-sref-btn').textContent = `风格参考 ${v.toFixed(2).replace(/0$/, '')}`;
+    }
+  });
+  scard.addEventListener('change', e => {
+    const m = e.target.closest('[data-sref-mode]');
+    if (m) { save({ srefMode: m.value }); srefRender(); }
+  });
+  scard.addEventListener('dragover', e => { e.preventDefault(); scard.classList.add('over'); });
+  scard.addEventListener('dragleave', () => scard.classList.remove('over'));
+  scard.addEventListener('drop', e => {
+    e.preventDefault(); scard.classList.remove('over');
+    const p = e.dataTransfer.getData(DRAG);
+    if (p) { if (IMG.test(p)) { sref = { path: p, url: raw(p) }; srefRender(); } else toast('这不是图片'); return; }
+    if (e.dataTransfer.files[0]) setSrefBlob(e.dataTransfer.files[0]);
+  });
   // 视频：扩写开关；“加镜头”在描述末尾加一行 [镜头N]（已经有一段没标镜头的文字时，先把它标成 [镜头1]）
   const venh = () => $('#img-venhance').classList.toggle('on', load().venhance !== false);
   venh();
@@ -881,6 +1049,7 @@ export async function initImage() {
   $('#img-up-go').onclick = () => { const b = srcBody('up'); if (b) start({ kind: 'upscale', scale: +$('#img-scale').value, folder: folder(), ...b }); };
 
   $('#img-body').addEventListener('click', e => {
+    const gd = e.target.closest('[data-gal-dir]'); if (gd) { if (!gd.classList.contains('cur')) setGalDir(gd.dataset.galDir); return; }
     const z = e.target.closest('img[data-zoom-src]'); if (z) { emit('zoom', z.src); return; }
     const u = e.target.closest('[data-use-view]'); if (u && viewFile) { setSrc(u.dataset.useView, { path: viewFile, url: raw(viewFile) }); return; }
     const vr = e.target.closest('.vr[data-i]'), vi = vr ? +vr.dataset.i : -1;
@@ -910,7 +1079,8 @@ export async function initImage() {
     }
     if (b.dataset.act === 'again') {
       $('#img-prompt').value = r.prompt || ''; $('#img-seed').value = r.seed ?? '';
-      if (r.model) { $('#img-model').value = r.model; modelHint(); }
+      save({ hires: !!r.hires });
+      if (r.model) { $('#img-model').value = r.model; modelHint(); } else modelHint();
       lsel.image = (r.loras || []).map(x => ({ ...newItem(x.name), strength: x.strength ?? 1 })); saveLoras(); fillFrom('image', r);
       if (r.sizekey) { setOpt($('#img-size'), r.sizekey); save({ size: $('#img-size').value }); }
       switchTab('t2i'); loraBox(); toast('已填好');
@@ -958,7 +1128,7 @@ export async function initImage() {
     live.forEach(r => { r.path = fix(r.path); });
     for (const w of ['edit', 'up']) if (src[w]?.path && fix(src[w].path) !== src[w].path) { const p = fix(src[w].path); setSrc(w, { path: p, url: raw(p) }); }
     if (vrefs.some(x => x.path && fix(x.path) !== x.path)) { vrefs.forEach(x => { if (x.path) { x.path = fix(x.path); x.url = raw(x.path); } }); renderVrefs(); }
-    for (const [key, b] of [['folder', '图片'], ['vfolder', '视频']]) {
+    for (const [key, b] of [['folder', '图片'], ['vfolder', '视频'], ['galDir', '图片'], ['vgalDir', '视频']]) {
       const f = load()[key];
       if (f) { const full = settings.config.sandbox + '\\' + b + '\\' + f, nf = fix(full); if (nf !== full) save({ [key]: nf.replace(new RegExp('^.*?\\\\' + b + '\\\\'), '') }); }
     }
@@ -967,9 +1137,14 @@ export async function initImage() {
   on('files-trashed', () => reloadInfo());
   on('files-changed', () => reloadInfo());
   document.addEventListener('paste', e => {
-    if (!active || tab === 't2i') return;
+    if (!active) return;
     const it = [...(e.clipboardData?.items || [])].find(i => i.type.startsWith('image/'));
-    if (it) { e.preventDefault(); fromBlob(tab === 'edit' ? 'edit' : tab === 'video' ? 'vid' : 'up', it.getAsFile()); }
+    if (!it) return;
+    if (tab === 't2i') {
+      if (canStyleRef()) { e.preventDefault(); setSrefBlob(it.getAsFile()); srefOpen(true); }
+      return;
+    }
+    e.preventDefault(); fromBlob(tab === 'edit' ? 'edit' : tab === 'video' ? 'vid' : 'up', it.getAsFile());
   });
   on('mod', m => { active = m === 'img'; if (active) reloadInfo(); });
   on('active-file', p => {

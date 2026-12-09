@@ -13,6 +13,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import time
 
 import numpy as np
@@ -715,16 +716,52 @@ def files(lib):
 
 # ---------------------------------------------------------------- 检索
 _cache = {"version": -1, "ids": None, "libs": None, "mat": None}
+_cache_lock = threading.Lock()
 
 
 def _matrix():
-    if _cache["version"] != STATUS["version"] or _cache["mat"] is None:
-        with _db() as c:
-            rows = c.execute("SELECT id, lib, vec FROM chunks").fetchall()
-        _cache.update(version=STATUS["version"], ids=np.array([r[0] for r in rows], dtype=np.int64),
-                      libs=np.array([r[1] for r in rows], dtype=object),
-                      mat=np.frombuffer(b"".join(r[2] for r in rows), dtype=np.float32).reshape(len(rows), -1) if rows else np.zeros((0, 1024), np.float32))
-    return _cache
+    with _cache_lock:
+        if _cache["version"] != STATUS["version"] or _cache["mat"] is None:
+            with _db() as c:
+                rows = c.execute("SELECT id, lib, vec FROM chunks").fetchall()
+            _cache.update(version=STATUS["version"], ids=np.array([r[0] for r in rows], dtype=np.int64),
+                          libs=np.array([r[1] for r in rows], dtype=object),
+                          mat=np.frombuffer(b"".join(r[2] for r in rows), dtype=np.float32).reshape(len(rows), -1) if rows else np.zeros((0, 1024), np.float32))
+        return {"ids": _cache["ids"], "libs": _cache["libs"], "mat": _cache["mat"]}
+
+
+def _vec_rank(m, lib_ids, qv):
+    out = {}
+    mask = np.array([l in lib_ids for l in m["libs"]])
+    if mask.any():
+        scores = m["mat"] @ qv
+        scores[~mask] = -1
+        for rank, i in enumerate(np.argsort(-scores)[:30]):
+            if scores[i] > 0:
+                out[int(m["ids"][i])] = 1 / (60 + rank)
+    return out
+
+
+def _fts_rank(fq, lib_ids):
+    out = {}
+    marks = ",".join("?" * len(lib_ids))
+    with _db() as c:
+        try:
+            rows = c.execute(f"SELECT chunks.id FROM chunks_fts JOIN chunks ON chunks.id = chunks_fts.rowid WHERE chunks_fts MATCH ? "
+                             f"AND chunks.lib IN ({marks}) ORDER BY bm25(chunks_fts) LIMIT 30", (fq, *lib_ids)).fetchall()
+        except sqlite3.OperationalError:
+            rows = []
+    for rank, (cid,) in enumerate(rows):
+        out[cid] = 1 / (60 + rank)
+    return out
+
+
+def _fetch_chunks(top, fused):
+    with _db() as c:
+        marks = ",".join("?" * len(top))
+        rows = {r[0]: r for r in c.execute(f"SELECT id, path, lib, text, loc FROM chunks WHERE id IN ({marks})", top).fetchall()}
+    return [{"id": i, "path": rows[i][1], "lib": rows[i][2], "text": rows[i][3], "loc": rows[i][4], "score": round(fused[i] * 30, 3)}
+            for i in top if i in rows]
 
 
 def _fts_query(q):
@@ -742,43 +779,27 @@ RERANK_TOP = 8          # 重排在 CPU 上每段约 0.4 秒，只重排两路�
 
 
 async def search(query, lib_ids, k=6, rerank=True):
-    """语义和关键词各取 30 段，按两边的名次合并（倒数名次相加），前 8 段交给重排模型。"""
+    """语义和关键词各取 30 段，按两边的名次合并（倒数名次相加），前 8 段交给重排模型；SQLite 与矩阵计算放后台线程避免阻塞事件循环。"""
     query = (query or "").strip()
     if not query or not lib_ids:
         return []
     lib_ids = set(lib_ids)
     fused = {}
     # 语义
-    m = _matrix()
+    m = await asyncio.to_thread(_matrix)
     if len(m["ids"]):
         qv = (await _embed([query], query=True))[0]
-        mask = np.array([l in lib_ids for l in m["libs"]])
-        if mask.any():
-            scores = m["mat"] @ qv
-            scores[~mask] = -1
-            for rank, i in enumerate(np.argsort(-scores)[:30]):
-                if scores[i] > 0:
-                    fused[int(m["ids"][i])] = fused.get(int(m["ids"][i]), 0) + 1 / (60 + rank)
+        for cid, sc in (await asyncio.to_thread(_vec_rank, m, lib_ids, qv)).items():
+            fused[cid] = fused.get(cid, 0) + sc
     # 关键词
     fq = _fts_query(query)
     if fq:
-        marks = ",".join("?" * len(lib_ids))
-        with _db() as c:
-            try:
-                rows = c.execute(f"SELECT chunks.id FROM chunks_fts JOIN chunks ON chunks.id = chunks_fts.rowid WHERE chunks_fts MATCH ? "
-                                 f"AND chunks.lib IN ({marks}) ORDER BY bm25(chunks_fts) LIMIT 30", (fq, *lib_ids)).fetchall()
-            except sqlite3.OperationalError:
-                rows = []
-        for rank, (cid,) in enumerate(rows):
-            fused[cid] = fused.get(cid, 0) + 1 / (60 + rank)
+        for cid, sc in (await asyncio.to_thread(_fts_rank, fq, lib_ids)).items():
+            fused[cid] = fused.get(cid, 0) + sc
     if not fused:
         return []
     top = sorted(fused, key=lambda i: -fused[i])[:max(k, RERANK_TOP if rerank else k)]
-    with _db() as c:
-        marks = ",".join("?" * len(top))
-        rows = {r[0]: r for r in c.execute(f"SELECT id, path, lib, text, loc FROM chunks WHERE id IN ({marks})", top).fetchall()}
-    items = [{"id": i, "path": rows[i][1], "lib": rows[i][2], "text": rows[i][3], "loc": rows[i][4], "score": round(fused[i] * 30, 3)}
-             for i in top if i in rows]
+    items = await asyncio.to_thread(_fetch_chunks, top, fused)
     if rerank and len(items) > 1:
         try:
             r = await llm.post("/v1/rerank", json={"model": RERANK, "query": query, "documents": [i["text"][:700] for i in items]}, timeout=120)

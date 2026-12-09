@@ -637,7 +637,7 @@ async def _loop(run, model, allow_think, web):
         # 固定部分（系统提示词 + 工具说明）用模型自己的分词器数一次 token；以前按字数估，英文 JSON 被高估，历史只剩一半
         fixed_tok = await _fixed_tokens(model, system, schemas)
         max_chars = int(min(HISTORY_CHARS.get(model, ctx_tokens * 5), max(3000, (budget_tokens - fixed_tok - STATE_TOKENS) / run.hratio)))
-        hist = history(run, max_chars, keep_steps=keep_steps)
+        hist = await asyncio.to_thread(history, run, max_chars, keep_steps)
         state = state_message(run, web, step, vision)
         msgs = [{"role": "system", "content": system}] + hist + [state]
         carry = getattr(run, "carry_think", None)
@@ -1050,6 +1050,13 @@ async def _call(run, ctx, c):
         args = json.loads(c["function"]["arguments"] or "{}")
     except ValueError:
         out = "参数不是合法的 JSON，没有执行。检查引号和转义后重试。"
+        run.emit({"type": "step", "id": c["id"], "title": name, "status": "error", "tool": name, "result": out})
+        store.add_msg(run.conv, {"role": "tool", "tool_call_id": c["id"], "content": out}, {"title": name, "tool": name, "status": "error"})
+        run.need_think = True
+        return
+    arg_err = tools.validate_args(name, args)
+    if arg_err:
+        out = f"参数格式不对，没有执行：{arg_err}请按工具说明修正参数后重试。"
         run.emit({"type": "step", "id": c["id"], "title": name, "status": "error", "tool": name, "result": out})
         store.add_msg(run.conv, {"role": "tool", "tool_call_id": c["id"], "content": out}, {"title": name, "tool": name, "status": "error"})
         run.need_think = True

@@ -12,11 +12,10 @@ function Test-Port([int]$port) {
     try { $c.Connect('127.0.0.1', $port); $true } catch { $false } finally { $c.Close() }
 }
 
-# 网页服务（端口 8088），后台运行、不显示窗口
+# 网页服务（端口 8088），后台运行、不显示窗口；日志改为追加写入，避免覆盖重启前报错
 if (-not (Test-Port 8088)) {
-    Start-Process -FilePath "$root\hub\.venv\Scripts\python.exe" -ArgumentList "`"$root\hub\server.py`"" `
-        -WorkingDirectory $root -WindowStyle Hidden `
-        -RedirectStandardError "$root\logs\hub.log" -RedirectStandardOutput "$root\logs\hub.out.log"
+    $cmdLine = "/d /c `"`"$root\hub\.venv\Scripts\python.exe`" `"$root\hub\server.py`" >> `"$root\logs\hub.out.log`" 2>> `"$root\logs\hub.log`"`""
+    Start-Process -FilePath "cmd.exe" -ArgumentList $cmdLine -WorkingDirectory $root -WindowStyle Hidden
 }
 
 if (Test-Port 8080) {
